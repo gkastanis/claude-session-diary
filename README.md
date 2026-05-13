@@ -148,6 +148,32 @@ Cost in dollars is deliberately not computed — pricing changes per model and t
 
 Disable with `SESSION_DIARY_METADATA=0` in the hook environment.
 
+## Use with Obsidian
+
+The diary output maps cleanly onto Andrej Karpathy's [`llm-wiki` pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) (April 2026):
+
+> *"Obsidian is the IDE; the LLM is the programmer; the wiki is the codebase."*
+
+Karpathy's setup has three layers: `raw/` (sources), `journal/` (dated daily entries), and `wiki/` (LLM-synthesized cross-referenced pages). **This tool produces the `journal/` layer.** Whether you stop there or layer on synthesis is up to you.
+
+### Tier 0 — Point a vault at `~/diary/` (zero config)
+
+The diary is plain Markdown. Open Obsidian → *Open folder as vault* → choose `~/diary`. Done. You get rendered headings, dark mode, mobile sync (via Obsidian Sync or Syncthing), full-text search across all your sessions, and the section structure (`## HH:MM — <project>`) groups naturally.
+
+This is the cheapest, highest-value integration. The other tiers are optional.
+
+### Tier 1 — Dataview queries (opt-in frontmatter)
+
+The default metadata footer is a single italics line, which is human-readable but not Dataview-queryable. If you want `TABLE` views filtered by project / date / token spend, you'd need YAML frontmatter per session. **Not built into this tool** — open an issue if you want it as an opt-in mode and we'll add a `SESSION_DIARY_FORMAT=dataview` switch.
+
+### Tier 2 — Let Claude Code query the vault during sessions
+
+The recall hook (`recall.sh`) already surfaces recent diary entries for the current project at SessionStart. For richer in-session recall — "what did I do on auth last month?" answered mid-conversation — install [obsidian-claude-code-mcp](https://github.com/iansinnott/obsidian-claude-code-mcp). It exposes your vault to Claude Code as an MCP server, so the agent can `Read` and search any note (including diary entries) on demand.
+
+### Tier 3 — The `wiki/` synthesis layer
+
+The "compounding" half of Karpathy's pattern: an agent reads your `journal/` periodically and writes synthesized pages to a `wiki/` folder — one per project, plus theme pages that link across projects. Each new diary entry makes the wiki denser. This is out of scope for this tool, but runnable scaffolds exist: [NicholasSpisak/second-brain](https://github.com/NicholasSpisak/second-brain), [Ar9av/obsidian-wiki](https://github.com/Ar9av/obsidian-wiki).
+
 ## How the digest is prompted
 
 `capture.py` ships a single `DIGEST_PROMPT` that asks for past-tense plain prose, with explicit good and bad examples. The output goes straight into the diary — no JSON, no schema, no parsing — so the worst-case failure mode is a weirdly-worded sentence, not a broken hook.
