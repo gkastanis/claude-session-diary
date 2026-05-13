@@ -1,0 +1,15 @@
+{
+  "_comment": "Add this hooks block to ~/.claude/settings.json (or a project-scoped settings.json). Adjust the absolute path to capture.sh to match where you cloned this repo.",
+  "hooks": {
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/claude-session-diary/capture.sh"
+          }
+        ]
+      }
+    ]
+  }
+}

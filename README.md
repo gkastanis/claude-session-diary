@@ -1,0 +1,123 @@
+# claude-session-diary
+
+A SessionEnd hook for [Claude Code](https://claude.com/claude-code) that distills each session transcript into a one-paragraph diary entry and appends it to a daily markdown file at `~/diary/YYYY-MM-DD.md`.
+
+```
+# 2026-05-13
+
+## 09:42 — openbrain-drupal
+
+Shipped the dedup helper and wired it into the SessionEnd capture path.
+Calibrated the cosine threshold to 0.78 against a 10-pair test set.
+
+## 14:17 — claude-session-diary
+
+Drafted the README and ran tests; everything green.
+```
+
+## Why
+
+Claude Code sessions are ephemeral. The transcript files are huge and not optimized for "what was I working on yesterday?". A short prose summary, written per session into a daily file, gives you a human-readable trail that pairs well with `git log` for code changes and with whatever AI memory system you use for facts.
+
+This is a write-only diary — capture, no recall. If you want semantic recall layered on top, the diary text is plain markdown; route it into Obsidian, a vector DB, or anything else.
+
+## What it does
+
+On `SessionEnd`:
+
+1. Reads the transcript path from the hook event.
+2. Runs a Claude Haiku digest (`-p` headless invocation) over the last ~200 KB of the transcript.
+3. Asks for a 1–3 sentence narrative of what was actually worked on.
+4. Appends that narrative to today's diary file under a `## HH:MM — <project-slug>` section.
+
+The project slug comes from `git rev-parse --show-toplevel` of the session's working directory (falls back to the directory name).
+
+Everything is fire-and-forget: the hook returns immediately, the digest runs in a detached subprocess, and structured JSONL logs are written to `~/.claude/logs/claude-session-diary.jsonl` (override with `$SESSION_DIARY_LOG`).
+
+## Prerequisites
+
+- Python 3.10+ (stdlib only — no `pip install` needed)
+- The `claude` CLI on `$PATH` ([Claude Code](https://claude.com/claude-code))
+
+## Install
+
+```bash
+git clone https://github.com/<you>/claude-session-diary.git ~/projects/claude-session-diary
+chmod +x ~/projects/claude-session-diary/capture.sh
+```
+
+Then add the hook to `~/.claude/settings.json` (or a project-scoped `settings.json`):
+
+```json
+{
+  "hooks": {
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/you/projects/claude-session-diary/capture.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+See `settings.json.example`. Use an absolute path — `~` is not expanded inside hook commands.
+
+End a Claude Code session normally. After a few seconds, `~/diary/$(date +%F).md` should contain your first entry. If nothing shows up, check the log:
+
+```bash
+tail -n 20 ~/.claude/logs/claude-session-diary.jsonl
+```
+
+## Configuration
+
+Environment variables (all optional):
+
+| Var | Default | Purpose |
+|-----|---------|---------|
+| `SESSION_DIARY_LOG` | `~/.claude/logs/claude-session-diary.jsonl` | Where structured hook logs are written. |
+| `SESSION_DIARY_MODEL` | `claude-haiku-4-5-20251001` | Model passed to `claude --model` for the digest. Use any model your CLI is configured for. |
+
+The diary directory itself is hardcoded to `~/diary/` — to change it, edit `diary.py`. (Kept hardcoded because most users want one diary across all projects; if there's demand for an env var, open an issue.)
+
+## How the digest is prompted
+
+`capture.py` ships a single `DIGEST_PROMPT` that asks for past-tense plain prose, with explicit good and bad examples. The output goes straight into the diary — no JSON, no schema, no parsing — so the worst-case failure mode is a weirdly-worded sentence, not a broken hook.
+
+If the model judges the session had nothing memorable, it returns a single `-` and `capture.py` skips the diary write.
+
+## Testing
+
+```bash
+cd ~/projects/claude-session-diary
+python3 -m pytest -q
+```
+
+The tests cover the diary's file shape, fail-open semantics, and the `capture.main()` wire-up. They do not invoke the Claude CLI.
+
+## Layout
+
+```
+capture.sh        # SessionEnd hook entrypoint — fire-and-forget wrapper
+capture.py        # Digest pipeline: stdin → Haiku → narrative
+diary.py          # Append-only writer for ~/diary/YYYY-MM-DD.md
+tests/            # pytest suite
+settings.json.example
+```
+
+About 240 lines of Python total, no dependencies beyond the stdlib and the `claude` CLI.
+
+## Design notes
+
+- **Fire-and-forget.** `capture.sh` returns immediately so Claude Code can shut down. The digest runs in a detached `setsid` subprocess. The hook never blocks.
+- **Recursion guard.** The headless `claude -p` invocation also fires `SessionEnd` hooks. `capture.py` checks `$CLAUDE_SESSION_DIARY_DIGESTING` to bail out and avoid an infinite chain.
+- **Fail open.** Every failure path logs and continues — a busted hook should never lose data or block a session.
+- **Stdlib only.** No `pip install` step. Easier to audit, easier to drop into any environment.
+
+## License
+
+MIT. See `LICENSE`.
