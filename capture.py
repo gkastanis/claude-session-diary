@@ -19,6 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from diary import append_entry as append_diary
+from metadata import compute_metadata, format_footer
 
 DIGEST_MODEL = os.environ.get("SESSION_DIARY_MODEL", "claude-haiku-4-5-20251001")
 TRANSCRIPT_BYTE_LIMIT = 200_000
@@ -148,8 +149,27 @@ def main() -> int:
         return 0
 
     narrative = digest(transcript, slug)
-    log("digested", slug=slug, narrative_len=len(narrative))
-    append_diary(slug, narrative)
+
+    # Append metadata footer unless explicitly disabled. Parse failure must
+    # never block the narrative — that's the contract for the whole pipeline.
+    footer = ""
+    if os.environ.get("SESSION_DIARY_METADATA", "1") != "0":
+        try:
+            footer = format_footer(compute_metadata(transcript_path))
+        except Exception as e:
+            log("metadata_failed", slug=slug, err=str(e)[:300])
+
+    if narrative and footer:
+        entry = f"{narrative}\n\n{footer}"
+    elif footer:
+        # Digest produced no narrative, but the session burned tokens —
+        # record the metadata anyway so cost auditing stays complete.
+        entry = footer
+    else:
+        entry = narrative
+
+    log("digested", slug=slug, narrative_len=len(narrative), footer_len=len(footer))
+    append_diary(slug, entry)
     return 0
 
 

@@ -92,6 +92,7 @@ def test_main_calls_diary_with_narrative(monkeypatch, tmp_path):
 
     monkeypatch.setattr(sys, "stdin", _StringIOJson(event))
     monkeypatch.delenv(capture.RECURSION_GUARD, raising=False)
+    monkeypatch.setenv("SESSION_DIARY_METADATA", "0")
     monkeypatch.setattr(capture, "read_transcript", lambda p: "transcript text")
     monkeypatch.setattr(capture, "digest", lambda t, s: "Did some work today.")
 
@@ -105,8 +106,8 @@ def test_main_calls_diary_with_narrative(monkeypatch, tmp_path):
     assert diary_calls[0][1] == "Did some work today."
 
 
-def test_main_calls_diary_even_with_empty_narrative(monkeypatch, tmp_path):
-    """append_entry handles empty itself; capture should still call it."""
+def test_main_appends_metadata_footer(monkeypatch, tmp_path):
+    """When SESSION_DIARY_METADATA is unset/1, capture appends the footer."""
     import capture
 
     transcript_path = tmp_path / "transcript.jsonl"
@@ -115,6 +116,106 @@ def test_main_calls_diary_even_with_empty_narrative(monkeypatch, tmp_path):
 
     monkeypatch.setattr(sys, "stdin", _StringIOJson(event))
     monkeypatch.delenv(capture.RECURSION_GUARD, raising=False)
+    monkeypatch.delenv("SESSION_DIARY_METADATA", raising=False)
+    monkeypatch.setattr(capture, "read_transcript", lambda p: "transcript text")
+    monkeypatch.setattr(capture, "digest", lambda t, s: "Did the thing.")
+    monkeypatch.setattr(capture, "compute_metadata", lambda p: {"input_tokens": 100, "output_tokens": 50, "model": "claude-opus-4-7"})
+
+    diary_calls = []
+    monkeypatch.setattr(capture, "append_diary",
+                        lambda slug, narrative: diary_calls.append((slug, narrative)))
+
+    capture.main()
+    assert len(diary_calls) == 1
+    body = diary_calls[0][1]
+    assert body.startswith("Did the thing.")
+    assert "_100 in / 50 out · claude-opus-4-7_" in body
+
+
+def test_main_metadata_only_when_digest_empty(monkeypatch, tmp_path):
+    """If digest returns nothing but metadata is present, record the metadata anyway."""
+    import capture
+
+    transcript_path = tmp_path / "transcript.jsonl"
+    transcript_path.write_text("dummy", encoding="utf-8")
+    event = {"transcript_path": str(transcript_path), "cwd": str(tmp_path), "session_id": "sid"}
+
+    monkeypatch.setattr(sys, "stdin", _StringIOJson(event))
+    monkeypatch.delenv(capture.RECURSION_GUARD, raising=False)
+    monkeypatch.delenv("SESSION_DIARY_METADATA", raising=False)
+    monkeypatch.setattr(capture, "read_transcript", lambda p: "transcript text")
+    monkeypatch.setattr(capture, "digest", lambda t, s: "")
+    monkeypatch.setattr(capture, "compute_metadata", lambda p: {"input_tokens": 100, "output_tokens": 50, "model": "x"})
+
+    diary_calls = []
+    monkeypatch.setattr(capture, "append_diary",
+                        lambda slug, narrative: diary_calls.append((slug, narrative)))
+
+    capture.main()
+    assert diary_calls[0][1] == "_100 in / 50 out · x_"
+
+
+def test_main_disables_metadata_when_env_zero(monkeypatch, tmp_path):
+    import capture
+
+    transcript_path = tmp_path / "transcript.jsonl"
+    transcript_path.write_text("dummy", encoding="utf-8")
+    event = {"transcript_path": str(transcript_path), "cwd": str(tmp_path), "session_id": "sid"}
+
+    monkeypatch.setattr(sys, "stdin", _StringIOJson(event))
+    monkeypatch.delenv(capture.RECURSION_GUARD, raising=False)
+    monkeypatch.setenv("SESSION_DIARY_METADATA", "0")
+    monkeypatch.setattr(capture, "read_transcript", lambda p: "transcript text")
+    monkeypatch.setattr(capture, "digest", lambda t, s: "Did the thing.")
+    # If compute_metadata is invoked despite the env disable, fail loudly.
+    def boom(p):
+        raise AssertionError("compute_metadata should not be called when SESSION_DIARY_METADATA=0")
+    monkeypatch.setattr(capture, "compute_metadata", boom)
+
+    diary_calls = []
+    monkeypatch.setattr(capture, "append_diary",
+                        lambda slug, narrative: diary_calls.append((slug, narrative)))
+
+    capture.main()
+    assert diary_calls[0][1] == "Did the thing."
+
+
+def test_main_metadata_failure_does_not_block_narrative(monkeypatch, tmp_path):
+    """A broken metadata pass must not lose the digest narrative."""
+    import capture
+
+    transcript_path = tmp_path / "transcript.jsonl"
+    transcript_path.write_text("dummy", encoding="utf-8")
+    event = {"transcript_path": str(transcript_path), "cwd": str(tmp_path), "session_id": "sid"}
+
+    monkeypatch.setattr(sys, "stdin", _StringIOJson(event))
+    monkeypatch.delenv(capture.RECURSION_GUARD, raising=False)
+    monkeypatch.delenv("SESSION_DIARY_METADATA", raising=False)
+    monkeypatch.setattr(capture, "read_transcript", lambda p: "transcript text")
+    monkeypatch.setattr(capture, "digest", lambda t, s: "Important narrative.")
+    def boom(p):
+        raise RuntimeError("metadata blew up")
+    monkeypatch.setattr(capture, "compute_metadata", boom)
+
+    diary_calls = []
+    monkeypatch.setattr(capture, "append_diary",
+                        lambda slug, narrative: diary_calls.append((slug, narrative)))
+
+    capture.main()
+    assert diary_calls[0][1] == "Important narrative."
+
+
+def test_main_calls_diary_even_with_empty_narrative(monkeypatch, tmp_path):
+    """append_entry handles empty itself; capture should still call it (metadata off path)."""
+    import capture
+
+    transcript_path = tmp_path / "transcript.jsonl"
+    transcript_path.write_text("dummy", encoding="utf-8")
+    event = {"transcript_path": str(transcript_path), "cwd": str(tmp_path), "session_id": "sid"}
+
+    monkeypatch.setattr(sys, "stdin", _StringIOJson(event))
+    monkeypatch.delenv(capture.RECURSION_GUARD, raising=False)
+    monkeypatch.setenv("SESSION_DIARY_METADATA", "0")
     monkeypatch.setattr(capture, "read_transcript", lambda p: "transcript text")
     monkeypatch.setattr(capture, "digest", lambda t, s: "")
 

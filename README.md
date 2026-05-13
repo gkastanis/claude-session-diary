@@ -10,9 +10,13 @@ A SessionEnd hook for [Claude Code](https://claude.com/claude-code) that distill
 Shipped the dedup helper and wired it into the SessionEnd capture path.
 Calibrated the cosine threshold to 0.78 against a 10-pair test set.
 
+_65m · 95K in / 16K out · 1.2M cache · 8 tools · claude-opus-4-7_
+
 ## 14:17 — claude-session-diary
 
 Drafted the README and ran tests; everything green.
+
+_22m · 47.3K in / 8.2K out · 312K cache · 12 tools · claude-opus-4-7_
 ```
 
 ## Why
@@ -120,8 +124,29 @@ Environment variables (all optional):
 |-----|---------|---------|
 | `SESSION_DIARY_LOG` | `~/.claude/logs/claude-session-diary.jsonl` | Where structured hook logs are written. |
 | `SESSION_DIARY_MODEL` | `claude-haiku-4-5-20251001` | Model passed to `claude --model` for the digest. Use any model your CLI is configured for. |
+| `SESSION_DIARY_METADATA` | `1` | Set to `0` to suppress the metadata footer (duration / tokens / tools / model). |
 
 The diary directory itself is hardcoded to `~/diary/` — to change it, edit `diary.py`. (Kept hardcoded because most users want one diary across all projects; if there's demand for an env var, open an issue.)
+
+## Metadata footer
+
+By default, each session entry ends with a single italics line summarizing the session:
+
+```
+_22m · 47.3K in / 8.2K out · 312K cache · 12 tools · claude-opus-4-7_
+```
+
+Fields are computed locally from the transcript JSONL — no API calls:
+
+- **Duration** — first → last assistant timestamp
+- **Input / output tokens** — summed across all assistant turns
+- **Cache** — `cache_read_input_tokens` summed (the big number on long sessions)
+- **Tools** — count of `tool_use` content blocks across all assistant messages
+- **Model** — most-used model in the session
+
+Cost in dollars is deliberately not computed — pricing changes per model and tier, and the raw token counts are timeless. If you want cost reporting, parse the lines downstream with whatever price table is current.
+
+Disable with `SESSION_DIARY_METADATA=0` in the hook environment.
 
 ## How the digest is prompted
 
@@ -142,8 +167,9 @@ The tests cover the diary's file shape, fail-open semantics, and the `capture.ma
 
 ```
 capture.sh        # SessionEnd hook entrypoint — fire-and-forget wrapper
-capture.py        # Digest pipeline: stdin → Haiku → narrative
+capture.py        # Digest pipeline: stdin → Haiku → narrative + metadata footer
 diary.py          # Append-only writer for ~/diary/YYYY-MM-DD.md
+metadata.py       # Transcript JSONL → token/duration/tool stats
 recall.sh         # OPTIONAL SessionStart hook entrypoint
 recall.py         # Project-scoped diary parser → systemMessage
 tests/            # pytest suite
