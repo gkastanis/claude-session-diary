@@ -19,7 +19,16 @@ Drafted the README and ran tests; everything green.
 
 Claude Code sessions are ephemeral. The transcript files are huge and not optimized for "what was I working on yesterday?". A short prose summary, written per session into a daily file, gives you a human-readable trail that pairs well with `git log` for code changes and with whatever AI memory system you use for facts.
 
-This is a write-only diary — capture, no recall. If you want semantic recall layered on top, the diary text is plain markdown; route it into Obsidian, a vector DB, or anything else.
+The base install is write-only. An **optional** SessionStart recall hook surfaces recent entries for the current project at the start of new sessions (see `recall.sh` below). The diary text is plain markdown; if you want a richer recall layer, route it into Obsidian, a vector DB, or anything else.
+
+## Scope
+
+| | Storage | Recall |
+|---|---|---|
+| **Where** | `~/diary/YYYY-MM-DD.md` — one file per day, **all projects mixed** | `recall.sh` injects only the **current project's** recent entries |
+| **Why** | One chronological journal you can flip through like Obsidian or a notebook | At session start you care about *this* repo's context, not yesterday's unrelated work |
+
+Each section in the diary file is tagged `## HH:MM — <project-slug>`, so the same file is human-friendly to read top-to-bottom and machine-filterable for project-scoped recall.
 
 ## What it does
 
@@ -42,7 +51,7 @@ Everything is fire-and-forget: the hook returns immediately, the digest runs in 
 ## Install
 
 ```bash
-git clone https://github.com/<you>/claude-session-diary.git ~/projects/claude-session-diary
+git clone https://github.com/gkastanis/claude-session-diary.git ~/projects/claude-session-diary
 chmod +x ~/projects/claude-session-diary/capture.sh
 ```
 
@@ -66,6 +75,36 @@ Then add the hook to `~/.claude/settings.json` (or a project-scoped `settings.js
 ```
 
 See `settings.json.example`. Use an absolute path — `~` is not expanded inside hook commands.
+
+### Optional: SessionStart recall
+
+If you want recent diary entries for the *current* project injected as a system message when a new Claude Code session starts in that repo, add a second hook:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/you/projects/claude-session-diary/recall.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The base install works fine without this. Recall is purely a convenience layer for "remind me what I was doing in this repo last week." Tune with:
+
+| Var | Default | Purpose |
+|-----|---------|---------|
+| `SESSION_DIARY_LOOKBACK_DAYS` | `30` | How far back to scan diary files. |
+| `SESSION_DIARY_RECALL_LIMIT` | `5` | Max entries surfaced per session. |
+
+### Verifying
 
 End a Claude Code session normally. After a few seconds, `~/diary/$(date +%F).md` should contain your first entry. If nothing shows up, check the log:
 
@@ -105,11 +144,13 @@ The tests cover the diary's file shape, fail-open semantics, and the `capture.ma
 capture.sh        # SessionEnd hook entrypoint — fire-and-forget wrapper
 capture.py        # Digest pipeline: stdin → Haiku → narrative
 diary.py          # Append-only writer for ~/diary/YYYY-MM-DD.md
+recall.sh         # OPTIONAL SessionStart hook entrypoint
+recall.py         # Project-scoped diary parser → systemMessage
 tests/            # pytest suite
 settings.json.example
 ```
 
-About 240 lines of Python total, no dependencies beyond the stdlib and the `claude` CLI.
+No dependencies beyond the stdlib and the `claude` CLI.
 
 ## Design notes
 

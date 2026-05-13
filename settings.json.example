@@ -1,5 +1,5 @@
 {
-  "_comment": "Add this hooks block to ~/.claude/settings.json (or a project-scoped settings.json). Adjust the absolute path to capture.sh to match where you cloned this repo.",
+  "_comment": "Add the SessionEnd block to ~/.claude/settings.json. The SessionStart block is OPTIONAL — it injects recent diary entries for the current project as a system message at session start. Adjust the absolute paths to match where you cloned this repo.",
   "hooks": {
     "SessionEnd": [
       {
@@ -7,6 +7,16 @@
           {
             "type": "command",
             "command": "/absolute/path/to/claude-session-diary/capture.sh"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/claude-session-diary/recall.sh"
           }
         ]
       }
