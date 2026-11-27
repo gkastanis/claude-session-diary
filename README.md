@@ -140,8 +140,121 @@ Environment variables (all optional):
 | `SESSION_DIARY_MODEL` | `claude-haiku-5-5` | Model passed to `claude --model` for the digest. Use any model your CLI is configured for. |
 | `SESSION_DIARY_METADATA` | `1` | Set to `0` to suppress the metadata footer (duration / tokens / tools / model). |
 | `SESSION_DIARY_STATE_DIR` | `~/.local/state/claude-session-diary` | Where per-session digest state (byte offset, last entries) is kept. |
+| `SESSION_DIARY_ARCHIVE_DIR` | `~/.local/share/claude-session-diary/archive` | Private gzip transcript archive. |
+| `SESSION_DIARY_LEDGER_DB` | `$SESSION_DIARY_STATE_DIR/ledger.db` | Local SQLite evidence ledger. |
+| `SESSION_DIARY_LEDGER` | `1` | Set to `0` to turn archive, ledger, backfill and radar off. |
+| `SESSION_DIARY_RADAR_LIMIT` | `5` | Max radar lines added at SessionStart. |
 
 The diary directory itself is hardcoded to `~/diary/` — to change it, edit `diary.py`. (Kept hardcoded because most users want one diary across all projects; if there's demand for an env var, open an issue.)
+
+## Ledger and radar (v2)
+
+The capture hook also archives transcripts as private gzip files and records
+session facts, git actions and edited paths in a local SQLite ledger. This
+runs after the diary write, including sessions with an empty or skipped
+digest, and fails open. The new ledger and radar code makes no model calls.
+The existing narrative digest still uses Claude.
+
+Run the executable `./diary` wrapper from this checkout:
+
+```bash
+./diary radar                    # All known repos, last 30 days, with item ids
+./diary radar --all              # Include older items
+./diary radar --days 60          # Choose the session age window
+./diary radar --repo /path/to/repo
+./diary dismiss <id>             # Hide until its git fingerprint changes
+./diary backfill                 # Live transcripts and the archive
+./diary backfill --projects /path/to/projects --archive /path/to/archive
+```
+
+Backfill prefers a live transcript over its archived copy, archives live
+files, skips subagent directories, and prints JSON counts of sessions,
+events by kind, repos and errors. Counts describe the ledger totals, so
+rerunning over the same input gives the same counts. Backfill refreshes
+the radar cache for every known repo after ingestion.
+
+The live CLI checks repositories in parallel with eight workers and refreshes
+the cache for every repo checked. Items sort by last session timestamp
+(newest first), then kind, then branch. By default it shows items whose
+last session is within 30 days; `--days N` changes that window and `--all`
+includes older items. Both flags work with `--repo PATH`. A footer reports
+how many older items were hidden.
+
+Radar checks uncommitted changes in live worktrees containing a recorded
+session or event cwd, falling back to the main checkout. Items from other
+worktrees include their path. Ref checks use the common git directory, so
+removing a linked checkout does not hide the repository. Repositories under
+the OS temporary directory are skipped. Detached checkouts show
+`(detached)`; colliding repo names show paths (home shortened to `~`).
+
+Only branches with session branch or successful commit, push, branch-create
+or checkout evidence are checked for unpushed commits. The count is commits
+reachable from the local branch but from no remote ref, including branches
+without an upstream. Radar uses singular "1 commit not pushed". Status text
+is "uncommitted: 4 changed, 2 untracked", "uncommitted: 4 files", or
+"88 untracked files". Recorded branches not merged into the default branch and unpushed feature
+branches are suppressed when their upstream is gone, a successful MR merge is
+recorded for the branch, or `git cherry` finds no unique patches. The default is `origin/HEAD`, then `main`, then `master`.
+
+Recall appends the first five items in that order for the current repo.
+After ledger ingestion, the background capture hook recomputes loose ends
+for every repo touched. Only complete scans replace that repo's cache rows, atomically.
+Failed git calls, expired deadlines, and unavailable repositories preserve prior
+rows and freshness. Each refresh timestamps before scanning; the write transaction
+rejects results older than the stored per-repo check timestamp. Complete clean
+scans also update that timestamp, even when there are no cache rows.
+SessionStart reads cached items with no git subprocesses for them, then
+runs at most one live `git --no-optional-locks status --porcelain` for the
+current worktree, including when cwd is a subdirectory. Git metadata files
+provide the common directory, branch and HEAD without extra git calls.
+Matching dismissals are dropped. The header shows cache freshness once,
+for example `Loose ends in this repo (ledger, checked 2026-11-27 19:40):`.
+A missing per-repo check timestamp is shown as `checked unknown`. Unknown
+repositories return before live git status. Recorded cwd paths are resolved before
+matching worktrees. Dismissal looks up live radar items, then cached items, then a
+live check of the current worktree, including worktrees absent from the ledger. Its 300 ms guard
+covers local identity lookup, read-only SQLite access and the status call;
+a timed-out status retains cached items. Each background/live git call
+also has a two-second timeout. Whole recall process target: under about
+150 ms in typical repos; the cache avoids scanning other worktrees at startup.
+
+Shell extraction expands home and environment variables for both `cd` and
+`git -C`, and recognizes `env VAR=x git ...`. Stored command details redact
+embedded Authorization and PRIVATE-TOKEN headers, token options, and URL query
+tokens.
+
+Everything stays local. The archive contains full transcripts. The ledger
+stores matched subcommands, rejoined with `shlex.join` and truncated to 300
+characters, plus edited paths, parsed SHAs, branch refs and MR/PR URLs.
+Command details redact URL credentials and token/header values after
+`--token`, `-t`, `PRIVATE-TOKEN:`, and `Authorization:`. This is targeted
+redaction, not a general secret detector. Tool result text is not stored.
+Files are private (0600); newly created archive directories are 0700.
+Existing archive directories retain their permissions. See the configuration
+table for storage overrides. `SESSION_DIARY_LEDGER=0` turns this layer off
+without disabling the existing diary digest.
+
+Repo identity is the resolved git common directory, independent of origin;
+origin URL is stored separately. Existing slice-1 origin-based keys migrate
+on ledger writes. Session IDs come from transcript filenames, even when
+records contain resumed/forked IDs. Git identity subprocesses finish before
+ingest opens its write transaction.
+
+Shell extraction removes heredoc bodies and unquoted redirections (operators
+and targets, including `2>&1`) before quote-aware tokenization,
+splits shell operators, and keeps only the left command of a pipeline.
+It handles leading environment assignments, git global options, shell
+`cd` home/variable expansion, gh/glab repo flags, and glab API MR creation
+and merge calls. `cd` without an argument or with `-` retains the previous
+known cwd. Tool calls and results must both be present in the extracted
+range; missing results produce no Bash events. Arbitrary shell execution,
+functions and command substitutions are not interpreted.
+Quiet commits (`git commit -q`) print no `[branch sha]`, so their parsed
+commit ref stays empty.
+
+Dismissals use branch HEAD, plus the porcelain status hash for uncommitted
+items, so editing an already modified file without changing its status may
+leave that item dismissed.
 
 ## Metadata footer
 

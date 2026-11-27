@@ -323,6 +323,31 @@ def clean_narrative(text: str) -> str:
     return narrative
 
 
+def record_ledger(transcript_path, session_id, offset, end, diary_written=False):
+    """A ledger failure must never alter the diary checkpoint or hook result."""
+    if os.environ.get("SESSION_DIARY_LEDGER", "1") == "0":
+        return
+    try:
+        from archive import archive
+        from extract import extract
+        from ledger import open_ledger, ingest
+        from contextlib import closing
+        archived = archive(transcript_path, session_id)
+        if archived is None:
+            log("archive_failed", session_id=session_id)
+        extracted = extract(transcript_path, offset, end)
+        extracted["session"].setdefault("session_id", session_id)
+        if diary_written:
+            extracted["session"]["diary_ts"] = _dt.datetime.now(_dt.timezone.utc).isoformat()
+        with closing(open_ledger()) as conn:
+            touched = ingest(conn, extracted, transcript_path, archived)
+            if touched:
+                from radar import refresh_cache
+                refresh_cache(conn, touched)
+    except Exception as e:
+        log("ledger_failed", session_id=session_id, err=str(e)[:300])
+
+
 def main() -> int:
     if os.environ.get(RECURSION_GUARD) == "1":
         log("recursion_skipped")
@@ -351,12 +376,14 @@ def main() -> int:
     transcript = read_transcript(transcript_path, state["offset"], end)
     if not transcript:
         log("empty_transcript", slug=slug, offset=state["offset"])
+        record_ledger(transcript_path, session_id, state["offset"], end)
         return 0
 
     narrative = digest(transcript, slug, state["entries"])
     if narrative is None and precompact:
         # The next PreCompact or the SessionEnd digest will cover this stretch.
         log("digest_deferred", slug=slug, offset=state["offset"])
+        record_ledger(transcript_path, session_id, state["offset"], end)
         return 0
     narrative = narrative or ""
 
@@ -388,8 +415,10 @@ def main() -> int:
     log("digested", slug=slug, narrative_len=len(narrative), footer_len=len(footer))
     if append_diary(f"{slug} (before compact)" if precompact else slug, entry) is False:
         # Nothing was written, so leave the checkpoint for the next digest.
+        record_ledger(transcript_path, session_id, state["offset"], end)
         return 0
     save_state(session_id, end, state["entries"] + ([narrative] if narrative else []))
+    record_ledger(transcript_path, session_id, state["offset"], end, diary_written=bool(entry))
     return 0
 
 

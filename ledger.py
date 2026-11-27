@@ -1,0 +1,226 @@
+"""SQLite evidence storage and canonical repository identity."""
+from __future__ import annotations
+
+import datetime as _dt
+import os
+import hashlib
+import sqlite3
+import subprocess
+import time
+from pathlib import Path
+
+
+def repo_key(cwd, timeout=2) -> dict | None:
+    deadline = time.monotonic() + max(0, timeout)
+    if timeout <= 0 or not cwd or not Path(cwd).is_dir():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(cwd), "rev-parse", "--path-format=absolute",
+             "--git-common-dir", "--show-toplevel"],
+            capture_output=True, text=True, timeout=max(0.001, deadline - time.monotonic()))
+        if proc.returncode:
+            return None
+        common, toplevel = proc.stdout.strip().splitlines()
+        common = str(Path(common).resolve())
+        if time.monotonic() >= deadline:
+            return None
+        origin = subprocess.run(["git", "-C", str(cwd), "config", "--get", "remote.origin.url"],
+                                capture_output=True, text=True, timeout=max(0.001, deadline - time.monotonic()))
+        url = origin.stdout.strip() if origin.returncode == 0 else ""
+        main = Path(common).parent if Path(common).name == ".git" else Path(toplevel)
+        return {"repo_key": common, "repo_name": main.name,
+                "toplevel": str(main), "common_dir": common, "origin_url": url}
+    except Exception:
+        return None
+
+
+def ledger_path() -> Path:
+    from capture import STATE_DIR
+    state = Path(os.environ.get("SESSION_DIARY_STATE_DIR", STATE_DIR))
+    return Path(os.environ.get("SESSION_DIARY_LEDGER_DB", state / "ledger.db"))
+
+
+def open_ledger(path=None):
+    path = Path(path) if path is not None else ledger_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Create privately before sqlite opens it, including its WAL sidecars.
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    os.fchmod(fd, 0o600)
+    os.close(fd)
+    conn = sqlite3.connect(path, timeout=5)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS repo (
+                repo_key TEXT PRIMARY KEY, repo_name TEXT, toplevel TEXT, last_seen TEXT
+            );
+            CREATE TABLE IF NOT EXISTS session (
+                session_id TEXT PRIMARY KEY, repo_key TEXT, repo_name TEXT, cwd TEXT,
+                git_branch TEXT, entrypoint TEXT, first_ts TEXT, last_ts TEXT,
+                transcript_path TEXT, archive_path TEXT, diary_ts TEXT
+            );
+            CREATE TABLE IF NOT EXISTS event (
+                session_id TEXT NOT NULL, ts TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL,
+                repo_key TEXT, cwd TEXT, branch TEXT, ref TEXT NOT NULL DEFAULT '',
+                detail TEXT NOT NULL DEFAULT '', ok INTEGER,
+                UNIQUE(session_id, ts, kind, ref, detail)
+            );
+            CREATE INDEX IF NOT EXISTS event_repo_branch ON event(repo_key, branch, ts);
+            CREATE UNIQUE INDEX IF NOT EXISTS file_edit_session_path
+                ON event(session_id, ref) WHERE kind='file_edit';
+            CREATE TABLE IF NOT EXISTS radar_cache (
+                repo_key TEXT, item_id TEXT, kind TEXT, branch TEXT, worktree TEXT,
+                text TEXT, last_ts TEXT, session_id TEXT, fingerprint TEXT, checked_at TEXT,
+                PRIMARY KEY (repo_key, item_id)
+            );
+            CREATE TABLE IF NOT EXISTS dismissal (
+                item_id TEXT PRIMARY KEY, repo_key TEXT, kind TEXT, ref TEXT,
+                git_fingerprint TEXT NOT NULL, ts TEXT
+            );
+        """)
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(repo)")}
+        for column in ("common_dir", "origin_url", "radar_checked_at"):
+            if column not in columns:
+                conn.execute(f"ALTER TABLE repo ADD COLUMN {column} TEXT")
+        # Consolidate slice-1 identities written before origin was separated.
+        for row in conn.execute("SELECT * FROM repo").fetchall():
+            old = row["repo_key"]
+            common = row["common_dir"] or old.split("|", 1)[0]
+            origin = row["origin_url"] or (old.split("|", 1)[1] if "|" in old else "")
+            if old != common:
+                conn.execute("""INSERT OR IGNORE INTO repo
+                    (repo_key, repo_name, toplevel, last_seen, common_dir, origin_url)
+                    VALUES (?, ?, ?, ?, ?, ?)""",
+                    (common, row["repo_name"], row["toplevel"], row["last_seen"], common, origin))
+                for dismissal in conn.execute("SELECT * FROM dismissal WHERE repo_key=?", (old,)).fetchall():
+                    identity = f"{common}|{dismissal['kind']}|{dismissal['ref']}"
+                    if dismissal["kind"] == "uncommitted" and Path(row["toplevel"]) != Path(common).parent:
+                        identity += "|" + row["toplevel"]
+                    new_id = hashlib.sha1(identity.encode()).hexdigest()[:8]
+                    conn.execute("INSERT OR IGNORE INTO dismissal VALUES (?, ?, ?, ?, ?, ?)",
+                                 (new_id, common, dismissal["kind"], dismissal["ref"],
+                                  dismissal["git_fingerprint"], dismissal["ts"]))
+                    conn.execute("DELETE FROM dismissal WHERE item_id=?", (dismissal["item_id"],))
+                for table in ("session", "event"):
+                    conn.execute(f"UPDATE {table} SET repo_key=? WHERE repo_key=?", (common, old))
+                conn.execute("DELETE FROM repo WHERE repo_key=?", (old,))
+            conn.execute("UPDATE repo SET common_dir=?, origin_url=? WHERE repo_key=?",
+                         (common, origin, common))
+        conn.commit()
+        return conn
+    except Exception:
+        conn.close()
+        raise
+
+
+def _remember_repo(conn, identity, ts):
+    if identity:
+        conn.execute("""INSERT INTO repo
+            (repo_key, repo_name, toplevel, last_seen, common_dir, origin_url)
+            VALUES (:repo_key, :repo_name, :toplevel, :ts, :common_dir, :origin_url)
+            ON CONFLICT(repo_key) DO UPDATE SET repo_name=excluded.repo_name,
+            toplevel=excluded.toplevel, common_dir=excluded.common_dir,
+            origin_url=excluded.origin_url, last_seen=max(repo.last_seen, excluded.last_seen)
+        """, {**identity, "ts": ts or ""})
+
+
+def upsert_session(conn, session):
+    columns = ("session_id", "repo_key", "repo_name", "cwd", "git_branch", "entrypoint",
+               "first_ts", "last_ts", "transcript_path", "archive_path", "diary_ts")
+    data = {key: session.get(key) or None for key in columns}
+    conn.execute("""INSERT INTO session VALUES (
+        :session_id, :repo_key, :repo_name, :cwd, :git_branch, :entrypoint,
+        :first_ts, :last_ts, :transcript_path, :archive_path, :diary_ts)
+        ON CONFLICT(session_id) DO UPDATE SET
+        repo_key=coalesce(excluded.repo_key, session.repo_key),
+        repo_name=coalesce(excluded.repo_name, session.repo_name),
+        cwd=coalesce(excluded.cwd, session.cwd),
+        git_branch=coalesce(excluded.git_branch, session.git_branch),
+        entrypoint=coalesce(excluded.entrypoint, session.entrypoint),
+        first_ts=coalesce(min(session.first_ts, excluded.first_ts), session.first_ts, excluded.first_ts),
+        last_ts=coalesce(max(session.last_ts, excluded.last_ts), session.last_ts, excluded.last_ts),
+        transcript_path=coalesce(excluded.transcript_path, session.transcript_path),
+        archive_path=coalesce(excluded.archive_path, session.archive_path),
+        diary_ts=coalesce(excluded.diary_ts, session.diary_ts)
+    """, data)
+
+
+def resolve_events(events):
+    return [(event, repo_key(event.get("cwd"))) for event in events]
+
+
+def add_events(conn, session_id, events, *, resolved=None):
+    prepared = resolve_events(events) if resolved is None else resolved
+    for event, identity in prepared:
+        _remember_repo(conn, identity, event.get("ts"))
+        conn.execute("""INSERT OR IGNORE INTO event VALUES (
+            :session_id, :ts, :kind, :repo_key, :cwd, :branch, :ref, :detail, :ok)
+        """, {"session_id": session_id, "ts": event.get("ts") or "",
+              "kind": event["kind"], "repo_key": identity["repo_key"] if identity else None,
+              "cwd": event.get("cwd"), "branch": event.get("branch"),
+              "ref": event.get("ref") or "", "detail": (event.get("detail") or "")[:300],
+              "ok": event.get("ok")})
+
+
+def ingest(conn, extracted, transcript_path, archive_path=None):
+    session = dict(extracted["session"])
+    session["session_id"] = Path(transcript_path).name.removesuffix(".gz").removesuffix(".jsonl")
+    identity = repo_key(session.get("cwd"))
+    if identity:
+        session.update({key: identity[key] for key in ("repo_key", "repo_name")})
+    session.update(transcript_path=str(transcript_path),
+                   archive_path=str(archive_path) if archive_path else None)
+    resolved = resolve_events(extracted["events"])
+    with conn:
+        _remember_repo(conn, identity, session.get("last_ts"))
+        upsert_session(conn, session)
+        add_events(conn, session["session_id"], extracted["events"], resolved=resolved)
+    return {i["repo_key"] for i in [identity, *(i for _, i in resolved)] if i}
+
+
+def repos(conn):
+    return [dict(row) for row in conn.execute("SELECT * FROM repo ORDER BY repo_name, repo_key")]
+
+
+def evidence_branches(conn, key, kind):
+    return {row[0] for row in conn.execute(
+        "SELECT DISTINCT branch FROM event WHERE repo_key=? AND kind=? AND ok=1 AND branch != ''",
+        (key, kind))}
+
+
+def last_session(conn, repo_key, branch=None):
+    if branch:
+        row = conn.execute("""SELECT session_id, ts AS last_ts FROM event
+            WHERE repo_key=? AND branch=? ORDER BY ts DESC, rowid DESC LIMIT 1
+        """, (repo_key, branch)).fetchone()
+        session = conn.execute("""SELECT session_id, last_ts FROM session
+            WHERE repo_key=? AND git_branch=? ORDER BY last_ts DESC LIMIT 1
+        """, (repo_key, branch)).fetchone()
+        candidates = [dict(r) for r in (row, session) if r]
+        if candidates:
+            return max(candidates, key=lambda r: r["last_ts"] or "")
+    row = conn.execute("""SELECT session_id, last_ts FROM (
+        SELECT session_id, last_ts FROM session WHERE repo_key=?
+        UNION ALL SELECT session_id, ts AS last_ts FROM event WHERE repo_key=?
+        ) ORDER BY last_ts DESC LIMIT 1""", (repo_key, repo_key)).fetchone()
+    return dict(row) if row else {}
+
+
+def dismiss(conn, item_id, fingerprint, *, repo_key=None, kind=None, ref=None):
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO dismissal VALUES (?, ?, ?, ?, ?, ?)",
+                     (item_id, repo_key, kind, ref, fingerprint, _dt.datetime.now().isoformat()))
+
+
+def is_dismissed(conn, item_id, fingerprint):
+    return conn.execute("SELECT 1 FROM dismissal WHERE item_id=? AND git_fingerprint=?",
+                        (item_id, fingerprint)).fetchone() is not None
+
+
+def counts(conn):
+    return {"sessions": conn.execute("SELECT count(*) FROM session").fetchone()[0],
+            "events": dict(conn.execute("SELECT kind, count(*) FROM event GROUP BY kind")),
+            "repos": conn.execute("SELECT count(*) FROM repo").fetchone()[0]}
