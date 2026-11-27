@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sqlite3
+import shutil
 import sys
 from contextlib import closing
 from pathlib import Path
@@ -32,6 +33,8 @@ def backfill(conn, projects, archives):
             ledger.ingest(conn, extracted, path, archived)
         except Exception:
             errors += 1
+    if not errors:
+        ledger.finish_friction_rebuild(conn)
     radar.refresh_cache(conn)
     return {**ledger.counts(conn), "errors": errors}
 
@@ -51,6 +54,71 @@ def recent_items(items, days):
     return visible, len(items) - len(visible)
 
 
+
+def friction_command(conn, args, parser):
+    action = args.friction_action
+    if action and action != "export":
+        item = ledger.friction_detail(conn, args.sig)
+        if item is None:
+            parser.error("unknown friction signature: " + args.sig)
+        if action == "note":
+            try:
+                ledger.set_note(conn, args.sig, None if args.clear else args.text)
+            except ValueError as exc:
+                parser.error(str(exc))
+            print(f"{args.sig}: note {'cleared' if args.clear else 'set'}")
+        elif action in ("mute", "unmute"):
+            ledger.set_muted(conn, args.sig, action == "mute")
+            print(f"{args.sig}: {'muted' if action == 'mute' else 'unmuted'}")
+        else:
+            print(f"{args.sig}  {item['category']}  {item['text']}" + ("  (muted)" if item["muted"] else ""))
+            if item["note"]:
+                print("note: " + item["note"])
+            for occurrence in item["occurrences"]:
+                print(f"{occurrence['ts']}  session {occurrence['session_id']}  {occurrence['detail']}")
+                if occurrence["command"]:
+                    print("    failed: " + ledger.file_command(occurrence["command"]))
+            if not item["note"]:
+                for recovery in item["recoveries"]:
+                    print(f"{recovery['ts']}  session {recovery['session_id']}  next similar success: {recovery['command']}")
+        return 0
+    key = None
+    if args.repo is not None:
+        identity = ledger.repo_key(str(args.repo))
+        if identity is None:
+            return 0
+        key = identity["repo_key"]
+    items = ledger.friction(conn, days=None if args.all else args.days,
+                            category=args.category, repo_key=key, noted=args.noted)
+    if action == "export":
+        for item in items:
+            print(json.dumps({k: item[k] for k in
+                              ("sig_id", "category", "sessions", "count", "text", "note")}))
+        return 0
+    width = min(110, shutil.get_terminal_size((110, 24)).columns)
+    def shortened(line):
+        if len(line) <= width:
+            return line
+        prefix = line[:max(0, width - 3)]
+        if len(prefix) < len(line) and not line[len(prefix)].isspace():
+            # Back up to a word boundary unless that would drop most of the line.
+            cut = prefix.rsplit(" ", 1)[0] if " " in prefix else ""
+            if len(cut) >= len(prefix) * 0.6:
+                prefix = cut
+        return prefix.rstrip() + "..."
+    print(shortened("sig       sessions  count  last              category     note  error"))
+    for item in items:
+        stamp = item["last_ts"][:16].replace("T", " ")
+        line = (f"{item['sig_id']}  {item['sessions']:8}  {item['count']:5}  "
+                f"{stamp:16}  {item['category']:11}  {'*' if item['note'] else '':4}  {item['text']}")
+        print(shortened(line))
+        if item["note"]:
+            print(shortened("          note: " + item["note"]))
+        elif item["recovery"]:
+            recovery = item["recovery"]
+            print(shortened(f"          next similar success: {recovery['command']}   (session {recovery['session_id'][:8]})"))
+    return 0
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="diary")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -58,6 +126,21 @@ def main(argv=None):
     view.add_argument("--repo", type=Path)
     view.add_argument("--all", action="store_true", help="include older items")
     view.add_argument("--days", type=int, default=30)
+    friction = sub.add_parser("friction")
+    friction.add_argument("--repo", type=Path)
+    friction.add_argument("--all", action="store_true", help="include older occurrences")
+    friction.add_argument("--days", type=int, default=30)
+    friction.add_argument("--category", choices=("guard", "harness", "user_reject", "cli", "other"))
+    friction.add_argument("--noted", action="store_true", help="only signatures with notes")
+    actions = friction.add_subparsers(dest="friction_action")
+    for action in ("show", "mute", "unmute"):
+        actions.add_parser(action).add_argument("sig")
+    note = actions.add_parser("note")
+    note.add_argument("sig")
+    content = note.add_mutually_exclusive_group(required=True)
+    content.add_argument("text", nargs="?")
+    content.add_argument("--clear", action="store_true")
+    actions.add_parser("export")
     hide = sub.add_parser("dismiss")
     hide.add_argument("id")
     fill = sub.add_parser("backfill")
@@ -71,6 +154,10 @@ def main(argv=None):
         os.environ["SESSION_DIARY_ARCHIVE_DIR"] = str(args.archive)
     try:
         with closing(ledger.open_ledger()) as conn:
+            if args.command == "friction" and conn.execute("SELECT rebuild FROM friction_schema").fetchone()[0]:
+                print("Diary friction data needs rebuilding: run diary backfill.", file=sys.stderr)
+            if args.command == "friction":
+                return friction_command(conn, args, parser)
             if args.command == "backfill":
                 print(json.dumps(backfill(conn, args.projects, args.archive), sort_keys=True))
                 return 0
@@ -103,6 +190,8 @@ def main(argv=None):
                     print(line)
                 if hidden:
                     print(f"{hidden} more older than {args.days} days (diary radar --all)")
+    except BrokenPipeError:
+        raise
     except (OSError, sqlite3.Error) as exc:
         print(f"diary: {exc}", file=sys.stderr)
         return 1
@@ -110,4 +199,9 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        # Output piped into head or similar; exit quietly.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)

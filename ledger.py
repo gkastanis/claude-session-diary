@@ -4,9 +4,11 @@ from __future__ import annotations
 import datetime as _dt
 import os
 import hashlib
+import json
 import sqlite3
 import subprocess
 import time
+import sys
 from pathlib import Path
 
 
@@ -73,8 +75,22 @@ def open_ledger(path=None):
                 UNIQUE(session_id, ts, kind, ref, detail)
             );
             CREATE INDEX IF NOT EXISTS event_repo_branch ON event(repo_key, branch, ts);
+            CREATE INDEX IF NOT EXISTS event_kind_ref ON event(kind, ref, ts);
             CREATE UNIQUE INDEX IF NOT EXISTS file_edit_session_path
                 ON event(session_id, ref) WHERE kind='file_edit';
+            CREATE TABLE IF NOT EXISTS signature (
+                sig_id TEXT PRIMARY KEY, text TEXT, category TEXT,
+                first_ts TEXT, last_ts TEXT, muted INTEGER DEFAULT 0, note TEXT
+            );
+            CREATE TABLE IF NOT EXISTS recovery (
+                sig_id TEXT, session_id TEXT, ts TEXT, tool TEXT, command TEXT,
+                UNIQUE(sig_id, session_id, ts)
+            );
+            CREATE INDEX IF NOT EXISTS recovery_sig_ts ON recovery(sig_id, ts);
+            CREATE TABLE IF NOT EXISTS friction_schema (version INTEGER NOT NULL, rebuild INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS friction_annotation (
+                old_id TEXT PRIMARY KEY, prefix TEXT, note TEXT, muted INTEGER
+            );
             CREATE TABLE IF NOT EXISTS radar_cache (
                 repo_key TEXT, item_id TEXT, kind TEXT, branch TEXT, worktree TEXT,
                 text TEXT, last_ts TEXT, session_id TEXT, fingerprint TEXT, checked_at TEXT,
@@ -85,6 +101,25 @@ def open_ledger(path=None):
                 git_fingerprint TEXT NOT NULL, ts TEXT
             );
         """)
+        if "command" not in {r[1] for r in conn.execute("PRAGMA table_info(event)")}:
+            conn.execute("ALTER TABLE event ADD COLUMN command TEXT NOT NULL DEFAULT ''")
+        if "note" not in {r[1] for r in conn.execute("PRAGMA table_info(signature)")}:
+            conn.execute("ALTER TABLE signature ADD COLUMN note TEXT")
+        if conn.execute("SELECT 1 FROM friction_schema").fetchone() is None:
+            legacy = conn.execute("SELECT 1 FROM signature LIMIT 1").fetchone() is not None or conn.execute(
+                "SELECT 1 FROM event WHERE kind='tool_error' LIMIT 1").fetchone() is not None
+            if legacy:
+                from extract import redact_text
+                for row in conn.execute("SELECT * FROM signature WHERE coalesce(note, '') != '' OR muted != 0").fetchall():
+                    prefix = redact_text(row["text"] or "", limit=None)[:140]
+                    conn.execute("INSERT INTO friction_annotation VALUES (?, ?, ?, ?)",
+                                 (row["sig_id"], prefix, row["note"], row["muted"]))
+                    conn.execute("UPDATE signature SET text=? WHERE sig_id=?", (prefix, row["sig_id"]))
+                conn.execute("DELETE FROM event WHERE kind='tool_error'")
+                conn.execute("DELETE FROM recovery")
+                conn.execute("DELETE FROM signature WHERE coalesce(note, '') = '' AND coalesce(muted, 0)=0")
+                print("Diary friction schema upgraded: run diary backfill to rebuild friction data.", file=sys.stderr)
+            conn.execute("INSERT INTO friction_schema VALUES (2, ?)", (int(legacy),))
         columns = {r[1] for r in conn.execute("PRAGMA table_info(repo)")}
         for column in ("common_dir", "origin_url", "radar_checked_at"):
             if column not in columns:
@@ -160,13 +195,28 @@ def add_events(conn, session_id, events, *, resolved=None):
     prepared = resolve_events(events) if resolved is None else resolved
     for event, identity in prepared:
         _remember_repo(conn, identity, event.get("ts"))
-        conn.execute("""INSERT OR IGNORE INTO event VALUES (
-            :session_id, :ts, :kind, :repo_key, :cwd, :branch, :ref, :detail, :ok)
+        conn.execute("""INSERT OR IGNORE INTO event
+            (session_id, ts, kind, repo_key, cwd, branch, ref, detail, ok, command) VALUES (
+            :session_id, :ts, :kind, :repo_key, :cwd, :branch, :ref, :detail, :ok, :command)
         """, {"session_id": session_id, "ts": event.get("ts") or "",
               "kind": event["kind"], "repo_key": identity["repo_key"] if identity else None,
               "cwd": event.get("cwd"), "branch": event.get("branch"),
               "ref": event.get("ref") or "", "detail": (event.get("detail") or "")[:300],
-              "ok": event.get("ok")})
+              "ok": event.get("ok"), "command": (event.get("command") or "")[:200]})
+        if event["kind"] == "tool_error":
+            conn.execute("""INSERT INTO signature (sig_id, text, category, first_ts, last_ts)
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT(sig_id) DO UPDATE SET
+                text=CASE WHEN excluded.last_ts >= signature.last_ts THEN excluded.text ELSE signature.text END,
+                category=CASE WHEN excluded.last_ts >= signature.last_ts THEN excluded.category ELSE signature.category END,
+                first_ts=min(signature.first_ts, excluded.first_ts),
+                last_ts=max(signature.last_ts, excluded.last_ts)""",
+                (event["ref"], event["sig_text"], event["category"],
+                 event.get("ts") or "", event.get("ts") or ""))
+            recovery = event.get("recovery")
+            if recovery:
+                conn.execute("INSERT OR IGNORE INTO recovery VALUES (?, ?, ?, ?, ?)",
+                             (event["ref"], session_id, recovery["ts"], recovery["tool"],
+                              recovery["command"][:200]))
 
 
 def ingest(conn, extracted, transcript_path, archive_path=None):
@@ -228,3 +278,106 @@ def counts(conn):
     return {"sessions": conn.execute("SELECT count(*) FROM session").fetchone()[0],
             "events": dict(conn.execute("SELECT kind, count(*) FROM event GROUP BY kind")),
             "repos": conn.execute("SELECT count(*) FROM repo").fetchone()[0]}
+
+
+
+def _best_recovery(conn, sig_id, exclude_session=None):
+    row = conn.execute("""SELECT * FROM recovery WHERE sig_id=?
+        AND (? IS NULL OR session_id != ?) ORDER BY ts DESC, session_id DESC LIMIT 1""",
+        (sig_id, exclude_session, exclude_session)).fetchone()
+    return _safe_recovery(row) if row else None
+
+
+def file_command(command, tool="File"):
+    """Render legacy JSON inputs without exposing their other fields."""
+    if command.lstrip().startswith("{"):
+        try:
+            inp = json.loads(command)
+            path = inp.get("file_path", "") if isinstance(inp, dict) else ""
+            return f"{tool} {path if isinstance(path, str) else ''}".rstrip()
+        except ValueError:
+            return tool
+    return command
+
+
+def _safe_recovery(row):
+    item = dict(row)
+    if item["tool"] != "Bash":
+        item["command"] = file_command(item["command"], item["tool"])
+    return item
+
+
+def friction(conn, days=30, category=None, repo_key=None, noted=False):
+    cutoff = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=days)).isoformat() if days is not None else None
+    rows = conn.execute("""SELECT s.sig_id, s.text, s.category, s.muted, s.note,
+        count(DISTINCT e.session_id) AS sessions, count(*) AS count, max(e.ts) AS last_ts,
+        (SELECT detail FROM event WHERE kind='tool_error' AND ref=s.sig_id
+         ORDER BY ts DESC, rowid DESC LIMIT 1) AS detail
+        FROM signature s JOIN event e ON e.ref=s.sig_id AND e.kind='tool_error'
+        WHERE (? IS NULL OR julianday(e.ts) >= julianday(?))
+        AND (? IS NULL OR s.category=?) AND (? IS NULL OR e.repo_key=?)
+        AND (?=0 OR coalesce(s.note, '') != '')
+        GROUP BY s.sig_id ORDER BY sessions DESC, last_ts DESC, s.sig_id""",
+        (cutoff, cutoff, category, category, repo_key, repo_key, noted))
+    items = [dict(row) for row in rows]
+    for item in items:
+        item["recovery"] = _best_recovery(conn, item["sig_id"])
+    return items
+
+
+def friction_detail(conn, sig_id):
+    row = conn.execute("SELECT * FROM signature WHERE sig_id=?", (sig_id,)).fetchone()
+    if row is None:
+        return None
+    return {**dict(row), "occurrences": [dict(r) for r in conn.execute(
+        "SELECT * FROM event WHERE kind='tool_error' AND ref=? ORDER BY ts DESC, rowid DESC", (sig_id,))],
+        "recoveries": [_safe_recovery(r) for r in conn.execute(
+            "SELECT * FROM recovery WHERE sig_id=? ORDER BY ts DESC", (sig_id,))]}
+
+
+def set_muted(conn, sig_id, muted):
+    with conn:
+        return conn.execute("UPDATE signature SET muted=? WHERE sig_id=?", (int(muted), sig_id)).rowcount > 0
+
+
+def hint_for(conn, sig_id, exclude_session):
+    row = conn.execute("""SELECT s.*, count(DISTINCT e.session_id) AS sessions
+        FROM signature s JOIN event e ON e.ref=s.sig_id AND e.kind='tool_error'
+        WHERE s.sig_id=? AND s.muted=0 AND s.category != 'user_reject' AND e.session_id != ?
+        AND coalesce(s.note, '') != ''
+        GROUP BY s.sig_id HAVING count(DISTINCT e.session_id) >= 2""",
+        (sig_id, exclude_session)).fetchone()
+    if row is None:
+        return None
+    return dict(row)
+
+
+def set_note(conn, sig_id, note):
+    if note is not None and (not note.strip() or len(note) > 300):
+        raise ValueError("note must contain 1 to 300 characters")
+    with conn:
+        return conn.execute("UPDATE signature SET note=? WHERE sig_id=?", (note, sig_id)).rowcount > 0
+
+
+def finish_friction_rebuild(conn):
+    """Reattach legacy annotations only after a complete, successful backfill."""
+    with conn:
+        for old in conn.execute("SELECT * FROM friction_annotation").fetchall():
+            matches = conn.execute("""SELECT s.sig_id FROM signature s
+                WHERE substr(s.text, 1, length(?))=? AND EXISTS (
+                    SELECT 1 FROM event e WHERE e.kind='tool_error' AND e.ref=s.sig_id)
+                """, (old["prefix"], old["prefix"])).fetchall()
+            if len(matches) != 1:
+                continue
+            new_id = matches[0][0]
+            current = conn.execute("SELECT note FROM signature WHERE sig_id=?", (new_id,)).fetchone()[0]
+            if current and old["note"] and current != old["note"]:
+                # A new user annotation must not erase a retained legacy note.
+                continue
+            conn.execute("""UPDATE signature SET note=coalesce(note, ?), muted=max(muted, ?)
+                WHERE sig_id=?""", (old["note"], old["muted"], new_id))
+            conn.execute("DELETE FROM friction_annotation WHERE old_id=?", (old["old_id"],))
+            if old["old_id"] != new_id:
+                conn.execute("DELETE FROM signature WHERE sig_id=? AND NOT EXISTS (SELECT 1 FROM event WHERE kind='tool_error' AND ref=?)",
+                             (old["old_id"], old["old_id"]))
+        conn.execute("UPDATE friction_schema SET rebuild=0")

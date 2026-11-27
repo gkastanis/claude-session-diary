@@ -2,11 +2,19 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
 import re
 import shlex
 from pathlib import Path
+
+RECOVERY_JACCARD_THRESHOLD = 0.4
+
+
+def _similar_commands(left, right):
+    a, b = (set(re.findall(r"[\w./-]{3,}", command)) for command in (left, right))
+    return bool(a | b) and len(a & b) / len(a | b) >= RECOVERY_JACCARD_THRESHOLD
 
 
 def _string(value):
@@ -137,9 +145,7 @@ def _commands(command, cwd):
     except ValueError:
         return
     for words in segments:
-        if words and words[0] == "env":
-            words = words[1:]
-        while words and re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", words[0]):
+        while words and (words[0] == "env" or re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", words[0])):
             words = words[1:]
         if not words:
             continue
@@ -166,32 +172,206 @@ def _normalized(words, cwd):
     return [tool, *args], cwd
 
 
-def _detail(words):
+_TOKEN = re.compile(
+    r"(?:sk-ant-|sk-|ghp_|gho_|ghs_|github_pat_|glpat-|xox[abpr]-)[A-Za-z0-9_-]+"
+    r"|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){0,2}")
+_SECRET_NAME = re.compile(r"key|token|secret|pass|auth|cred|session", re.I)
+_SECRET_OPTION = re.compile(r"^(?:--(?:password|passwd|api-key|apikey|secret|token|auth)|-t)(?:=|$)", re.I)
+_HEADER = re.compile(r"((?:[\w-]+-(?:Key|Token)|Authorization|Cookie):)\s*(.*)", re.I)
+
+
+def _detail(words, limit=300):
+    """Shared redaction for command, error detail and signature text."""
     safe, redact_next, bearer_value = [], False, False
-    for word in words:
+    password_tool = any(Path(word).name in ("mysql", "docker", "psql", "sshpass") for word in words)
+    for index, word in enumerate(words):
+        word = _TOKEN.sub("***", word)
         word = re.sub(r"(://)[^/@\s]+@", r"\1***@", word)
         if redact_next:
             safe.append("***")
             redact_next = bearer_value and word.lower() in ("bearer", "basic")
             bearer_value = False
             continue
-        match = re.match(r"(?i)^(--token=|PRIVATE-TOKEN:|Authorization:)(.*)", word)
-        if match:
-            safe.append(match[1] + ("***" if match[2] else ""))
-            redact_next = not bool(match[2]) or (match[1].lower() == "authorization:" and match[2].strip().lower() in ("bearer", "basic"))
-            bearer_value = match[1].lower() == "authorization:"
+        assignment = re.match(r"^([A-Za-z_][A-Za-z_0-9]*)=(.*)", word, re.S)
+        header = _HEADER.search(word)
+        if assignment and _SECRET_NAME.search(assignment[1]) and (index == 0 or words[index - 1] != "-c"):
+            word = assignment[1] + "=***"
+        elif _SECRET_OPTION.match(word):
+            if "=" in word:
+                word = word.split("=", 1)[0] + "=***"
+            else:
+                redact_next = True
+        elif password_tool and word.startswith("-p"):
+            if word == "-p":
+                redact_next = True
+            else:
+                word = "-p***"
+        elif header:
+            value = header[2].strip().lower()
+            word = word[:header.start()] + header[1] + (" ***" if value else "")
+            redact_next = not value or value in ("bearer", "basic")
+            bearer_value = header[1].lower() == "authorization:"
         else:
-            header = re.search(r"(?i)(PRIVATE-TOKEN:|Authorization:)\s*(.*)", word)
-            word = re.sub(r"(?i)((?:PRIVATE-TOKEN:|Authorization:)\s*(?:Bearer\s+|Basic\s+)?)\S+",
-                          r"\1***", word)
-            word = re.sub(r"(?i)(--token=|\btoken=)[^&\s]+", r"\1***", word)
-            safe.append(word)
-            redact_next = word in ("--token", "-t")
-            if header:
-                value = header[2].strip().lower()
-                redact_next = not value or value in ("bearer", "basic")
-                bearer_value = header[1].lower() == "authorization:"
-    return shlex.join(safe)[:300]
+            word = re.sub(r"(?i)(\btoken=)[^&\s]+", r"\1***", word)
+        safe.append(word)
+    return shlex.join(safe)[:limit]
+
+
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+
+
+def redact_text(text, limit=200):
+    """Reuse command secret redaction without retaining shell quoting."""
+    text = _TOKEN.sub("***", _ANSI.sub("", text))
+    try:
+        words = shlex.split(text)
+    except ValueError:
+        # Prose apostrophes and broken shell quoting must still redact whole
+        # quoted option values. A missing closing quote consumes the remainder.
+        text = re.sub(r"(?i)(--(?:password|passwd|api-key|apikey|secret|token|auth)(?:=|\s+)|-t\s+)([\"'])(.*?)(?:\2|$)",
+                      r"\1***", text)
+        text = re.sub(r"(?i)((?:[\w-]+-(?:Key|Token)|Authorization|Cookie):\s*).+", r"\1***", text)
+        text = re.sub(r"\b([A-Za-z_][A-Za-z_0-9]*)=([\"'])(.*?)(?:\2|$)",
+                      lambda m: m[1] + "=***" if _SECRET_NAME.search(m[1]) else m[0], text)
+        words = text.split()
+    safe = shlex.split(_detail(words, limit=None))
+    return " ".join(safe)[:limit]
+
+
+
+def redact_command(command, limit=200):
+    """Retain shell operators and argument quoting while redacting values."""
+    def segment(words):
+        safe = shlex.split(_detail(words, limit=None))
+        parts, leading = [], True
+        for word in safe:
+            if leading and re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", word):
+                key, value = word.split("=", 1)
+                parts.append(key + "=" + shlex.quote(value))
+            else:
+                leading = False
+                parts.append(shlex.quote(word))
+        return " ".join(parts)
+
+    parts, words = [], []
+    try:
+        for token, operator in _operator_tokens(_strip_heredocs(_ANSI.sub("", command))):
+            if operator:
+                if words:
+                    parts.append(segment(words))
+                    words = []
+                if operator == "\n":
+                    if not parts or parts[-1] in ("|", "&&", "||", ";", "&"):
+                        continue
+                    operator = ";"
+                parts.append(operator)
+            else:
+                words.append(token)
+        if words:
+            parts.append(segment(words))
+    except ValueError:
+        return redact_text(command, limit)
+    return " ".join(parts)[:limit]
+
+def error_signature(error, tool):
+    """Shared transcript/hook signature, or None for an uninformative exit."""
+    text = _ANSI.sub("", _string(error)).strip()
+    if not text:
+        return None
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    line = lines[0]
+    cli = tool == "Bash" and re.match(r"Exit code \d+", line)
+    if cli:
+        line = next((line for line in lines[1:] if not re.match(r"^\s*\d+\s+(?:errors?|warnings?)\b", line, re.I) and re.search(
+            r"error|unknown|not found|invalid|denied|fatal|failed|no such|cannot|unrecognized|usage|refus",
+            line, re.I)), None)
+        if line is None:
+            return None
+    if (("PreToolUse" in text and ("hook error" in text or "BLOCKED" in text))
+            or text.startswith("This session is isolated in the worktree")
+            or "auto mode classifier" in text or "built-in Claude Code safety check" in text):
+        category = "guard"
+    elif text.startswith("<tool_use_error>"):
+        category = "harness"
+    elif "doesn't want to proceed with this tool use" in text or "tool use was rejected" in text:
+        category = "user_reject"
+    else:
+        category = "cli" if cli else "other"
+    if re.fullmatch(r".*hook error:\s*\[[^\]]+\]:", line) and len(lines) > 1:
+        line += " " + lines[1]
+    detail = redact_text(line)
+    # Recognize quoted paths before shell redaction removes quote boundaries.
+    normalized = re.sub(r"([\"'])(?:/|~/).*?\1", "<path>", line)
+    normalized = redact_text(normalized, 10000)
+    normalized = re.sub(r"(?<![\w/])(?:~(?:/[^\s<>\"'\]\):]*)?|/(?!/)[^\s<>\"'\]\):]*)", "<path>", normalized)
+    normalized = re.sub(r"\b[0-9a-fA-F]{7,40}\b", "<sha>", normalized)
+    normalized = re.sub(r"\d+", "<n>", normalized)
+    normalized = " ".join(normalized.split())[:1000]
+    # Preserve existing signature IDs while retaining the full text for show.
+    return dict(sig_id=hashlib.sha1(normalized.encode()).hexdigest()[:8],
+                sig_text=normalized, category=category, detail=detail)
+
+
+def _binary(command, cwd):
+    first = next(_commands(command, cwd), None)
+    if first is None:
+        return None
+    words, _ = _normalized(*first)
+    return Path(words[0]).name
+
+
+def _call_command(block):
+    inp = block.get("input")
+    if not isinstance(inp, dict):
+        return ""
+    command = (inp.get("command") if block.get("name") == "Bash"
+               else f"{block.get('name', '')} {_string(inp.get('file_path'))}".rstrip())
+    return _string(command)
+
+
+def _file_path(block):
+    inp = block.get("input")
+    return _string(inp.get("file_path")) if isinstance(inp, dict) else ""
+
+
+def _error_events(calls, results, result_ts, result_order):
+    events = []
+    for index, (block, ts, cwd, branch) in enumerate(calls):
+        result, ok = results.get(_string(block.get("id")), ("", None))
+        if ok is not False:
+            continue
+        name = _string(block.get("name"))
+        signature = error_signature(result, name)
+        if signature is None:
+            continue
+        command = _call_command(block)
+        binary = _binary(command, cwd) if name == "Bash" else None
+        recovery = None
+        failed_ts = result_ts.get(block.get("id"), ts)
+        candidates = sorted(calls[index + 1:index + 6],
+                            key=lambda call: result_order.get(call[0].get("id"), len(result_order)))
+        for later, later_ts, later_cwd, _ in candidates:
+            _, success = results.get(_string(later.get("id")), ("", None))
+            stamp = result_ts.get(later.get("id"), later_ts)
+            if (success is not True
+                    or result_order[later.get("id")] <= result_order[block.get("id")]):
+                continue
+            candidate = _call_command(later)
+            if name == "Bash":
+                if (later.get("name") != "Bash" or binary is None
+                        or _binary(candidate, later_cwd) != binary
+                        or not _similar_commands(command, candidate)):
+                    continue
+            elif not _file_path(block) or _file_path(later) != _file_path(block):
+                continue
+            recovery = dict(tool=later.get("name"), command=(redact_command(candidate) if later.get("name") == "Bash"
+                                                   else redact_text(candidate)), ts=stamp)
+            break
+        events.append(dict(ts=failed_ts, kind="tool_error", cwd=cwd, branch=branch,
+                           ref=signature.pop("sig_id"), tool=name, ok=False,
+                           command=(redact_command(command) if name == "Bash" else redact_text(command)),
+                           recovery=recovery, **signature))
+    return events
 
 
 def _mr_event(words, result, branch):
@@ -275,6 +455,8 @@ def extract(path, start=0, end=None) -> dict:
     events = []
     calls = []
     results = {}
+    result_ts = {}
+    result_order = {}
     edited = set()
     for record in _records(path, start, end):
         for source, dest in (("cwd", "cwd"),
@@ -301,6 +483,8 @@ def extract(path, start=0, end=None) -> dict:
                                        if isinstance(b, dict) and b.get("type") == "text")
                 if key:
                     results[key] = (_string(result), not bool(block.get("is_error")))
+                    result_ts[key] = ts
+                    result_order[key] = len(result_order)
             elif record.get("type") == "assistant" and block.get("type") == "tool_use":
                 calls.append((block, ts, _string(record.get("cwd")) or session.get("cwd", ""),
                               _string(record.get("gitBranch")) or session.get("git_branch", "")))
@@ -329,4 +513,5 @@ def extract(path, start=0, end=None) -> dict:
                     kind, ref, event_branch = parsed
                     events.append(dict(ts=ts, kind=kind, cwd=effective, branch=event_branch,
                                        ref=ref, detail=_detail(original), ok=ok))
+    events.extend(_error_events(calls, results, result_ts, result_order))
     return {"session": session, "events": events}

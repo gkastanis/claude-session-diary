@@ -228,7 +228,7 @@ stores matched subcommands, rejoined with `shlex.join` and truncated to 300
 characters, plus edited paths, parsed SHAs, branch refs and MR/PR URLs.
 Command details redact URL credentials and token/header values after
 `--token`, `-t`, `PRIVATE-TOKEN:`, and `Authorization:`. This is targeted
-redaction, not a general secret detector. Tool result text is not stored.
+redaction, not a general secret detector. Apart from the redacted error lines described below, tool result text is not stored.
 Files are private (0600); newly created archive directories are 0700.
 Existing archive directories retain their permissions. See the configuration
 table for storage overrides. `SESSION_DIARY_LEDGER=0` turns this layer off
@@ -255,6 +255,79 @@ commit ref stays empty.
 Dismissals use branch HEAD, plus the porcelain status hash for uncommitted
 items, so editing an already modified file without changing its status may
 leave that item dismissed.
+
+## Friction ledger (v2 slice 2)
+
+The deterministic extractor records recurring failures from every tool. The
+ledger stores redacted error lines and failing/recovery commands, each limited
+to 200 characters, plus normalized signatures, categories, timestamps and
+session IDs. It makes no model calls. Redaction reuses the existing token,
+header and URL-credential rules; it is not a general secret detector.
+
+Categories are `guard` (hook, worktree isolation and safety denials), `harness`
+(tool protocol errors), `user_reject`, `cli` (Bash exit with a meaningful error
+line), and `other`. Generic non-zero exits without an error line are skipped.
+Signatures normalize ANSI escapes, paths, SHAs, numbers and whitespace.
+
+```bash
+./diary friction                         # Last 30 days, ranked by session count
+./diary friction --days 60 --category guard
+./diary friction --repo /path/to/repo
+./diary friction --all                    # Include older occurrences
+./diary friction --noted                  # Only signatures with user notes
+./diary friction show <sig>               # Full text and occurrences
+./diary friction note <sig> "Read the file before editing."
+./diary friction note <sig> --clear
+./diary friction export                   # JSON lines for scripting
+./diary friction mute <sig>               # Stop hints for this signature
+./diary friction unmute <sig>
+./diary backfill                          # Populate from existing transcripts
+```
+
+The table sorts by distinct session count, then newest occurrence. Noted
+signatures have a `*` marker. Each signature shows `note:` when present,
+otherwise `next similar success:` if recorded. Report text truncates at word
+boundaries; `show` prints the full normalized signature text. Existing signature
+IDs are preserved (the hash still uses the first 140 normalized characters).
+Re-ingestion updates stored text, preserving notes and mute settings. The
+additive migration does not reclassify old recoveries; fresh extraction uses
+the new rules. Legacy JSON inputs are hidden in reports.
+
+A Bash recovery is the next successful Bash result within the next five tool
+calls with the same first binary after shell wrapper handling and token Jaccard
+similarity >= 0.4. Tokens use `[\w./-]{3,}`; the threshold is the module constant
+`extract.RECOVERY_JACCARD_THRESHOLD`. A file-tool recovery is the next successful
+result of any tool targeting the identical nonempty `file_path` within five
+calls. Other failures have no recovery. Non-Bash commands store and display only
+`<Tool> <file_path>`, never JSON input. Calls and results must be inside the
+extracted byte range, and the success must return after the failure. Candidates
+are ordered by result arrival. These are similar successes, not verified fixes.
+
+Notes are user-written, nonblank text of at most 300 characters. The additive
+`signature.note TEXT` migration preserves existing rows. `--noted` filters the
+report; `export` emits JSON lines with exactly `sig_id`, `category`, `sessions`,
+`count`, `text`, and `note` (null if absent), using the same filters and ordering.
+Use `--all export` to include old occurrences when drafting notes.
+
+Optionally add the `PostToolUseFailure` block from `settings.json.example`,
+with matcher `*` and the absolute path to executable `hint.sh`. It reads the
+ledger without writing to it and adds `additionalContext` only for signatures
+with a note, seen in at least two other sessions, not categorized as
+`user_reject`, and not muted. Automatic recoveries never appear in hints.
+Each signature is hinted once per session. The exact text is
+`Diary (seen in N earlier sessions): <note>`. The 300-character limit applies
+to the note, with the prefix added in full. The hook has a 150 ms budget and
+fails open on missing, locked or unavailable ledgers, including ledgers that
+have not yet received the note migration through a normal ledger open.
+The Python entrypoint counts imports and reserves 20 ms for startup. Slow
+interpreter startup or shell logging can still exceed the wall-clock target.
+
+Private 0600 deduplication state lives in
+`$SESSION_DIARY_STATE_DIR/hints/<session_id>.json`; files older than seven days
+are pruned when a hint is eligible. Concurrent hooks use a nonblocking file
+lock. `SESSION_DIARY_HINTS=0` disables hints only; `SESSION_DIARY_LEDGER=0`
+disables the ledger layer and hints. Removing the optional hook also disables
+hint injection. Muting preserves the signature in reports.
 
 ## Metadata footer
 
