@@ -36,9 +36,13 @@ def repo_key(cwd, timeout=2) -> dict | None:
 
 
 def ledger_path() -> Path:
+    if os.environ.get("SESSION_DIARY_LEDGER_DB"):
+        return Path(os.environ["SESSION_DIARY_LEDGER_DB"])
+    if os.environ.get("SESSION_DIARY_STATE_DIR"):
+        return Path(os.environ["SESSION_DIARY_STATE_DIR"]) / "ledger.db"
+    # Only import capture (and its dependencies) when no env var names the path.
     from capture import STATE_DIR
-    state = Path(os.environ.get("SESSION_DIARY_STATE_DIR", STATE_DIR))
-    return Path(os.environ.get("SESSION_DIARY_LEDGER_DB", state / "ledger.db"))
+    return Path(STATE_DIR) / "ledger.db"
 
 
 def open_ledger(path=None):
