@@ -2,7 +2,8 @@
 """Compute per-session metadata from a Claude Code transcript.
 
 Parses the transcript JSONL (one record per line), sums token usage across all
-assistant messages, counts tool_use blocks, derives session duration from the
+assistant messages (once per message: Claude Code stores one response as
+several records that repeat the same usage), counts tool_use blocks, derives session duration from the
 first → last assistant timestamp, and picks the dominant model.
 
 Output is shaped for the diary footer: a single italics line like
@@ -48,8 +49,12 @@ def _humanize_duration(seconds: float) -> str:
     return f"{hours}h{rem}m" if rem else f"{hours}h"
 
 
-def compute_metadata(transcript_path: str) -> dict:
+def compute_metadata(transcript_path: str, start: int = 0, end: int | None = None) -> dict:
     """Aggregate stats across all assistant messages in a transcript.
+
+    `start` and `end` are byte offsets: only records between them count, so a
+    session digested in stretches gets one footer per stretch with no double
+    counting.
 
     Returns an empty dict if the file is missing/unreadable or contains no
     assistant messages with usage data.
@@ -63,13 +68,23 @@ def compute_metadata(transcript_path: str) -> dict:
     cache_read = 0
     cache_creation = 0
     tool_calls = 0
+    # message id -> (usage, model) of its last record; records repeat these.
+    by_id: dict[str, tuple[dict, str | None]] = {}
+    pending: list[tuple[dict, str | None]] = []
     first_ts: str | None = None
     last_ts: str | None = None
     models: Counter = Counter()
 
     try:
-        with p.open(encoding="utf-8", errors="replace") as fh:
-            for line in fh:
+        with p.open("rb") as fh:
+            if 0 < start <= p.stat().st_size:
+                fh.seek(start)
+            pos = fh.tell()
+            for raw_line in fh:
+                pos += len(raw_line)
+                if end is not None and pos > end:
+                    break
+                line = raw_line.decode("utf-8", errors="replace")
                 line = line.strip()
                 if not line:
                     continue
@@ -80,16 +95,16 @@ def compute_metadata(transcript_path: str) -> dict:
                 if rec.get("type") != "assistant":
                     continue
 
-                msg = rec.get("message") or {}
-                usage = msg.get("usage") or {}
-                input_tokens += int(usage.get("input_tokens") or 0)
-                output_tokens += int(usage.get("output_tokens") or 0)
-                cache_read += int(usage.get("cache_read_input_tokens") or 0)
-                cache_creation += int(usage.get("cache_creation_input_tokens") or 0)
-
-                model = msg.get("model")
-                if isinstance(model, str) and model:
-                    models[model] += 1
+                msg = rec.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+                model = msg.get("model") if isinstance(msg.get("model"), str) and msg.get("model") else None
+                msg_id = msg.get("id")
+                if isinstance(msg_id, str) and msg_id:
+                    by_id[msg_id] = (usage, model)
+                else:
+                    pending.append((usage, model))
 
                 content = msg.get("content") or []
                 if isinstance(content, list):
@@ -106,6 +121,17 @@ def compute_metadata(transcript_path: str) -> dict:
     except Exception as e:
         _log("metadata_read_failed", err=str(e)[:300])
         return {}
+
+    for usage, model in pending + list(by_id.values()):
+        try:
+            input_tokens += int(usage.get("input_tokens") or 0)
+            output_tokens += int(usage.get("output_tokens") or 0)
+            cache_read += int(usage.get("cache_read_input_tokens") or 0)
+            cache_creation += int(usage.get("cache_creation_input_tokens") or 0)
+        except (TypeError, ValueError):
+            continue
+        if model:
+            models[model] += 1
 
     if input_tokens + output_tokens == 0 and not models:
         return {}

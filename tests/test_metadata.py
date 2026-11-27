@@ -187,3 +187,35 @@ def test_humanize_duration_thresholds():
     assert metadata._humanize_duration(59 * 60) == "59m"
     assert metadata._humanize_duration(60 * 60) == "1h"
     assert metadata._humanize_duration(90 * 60) == "1h30m"
+
+
+def test_one_response_split_over_records_counts_once(tmp_path):
+    """Claude Code writes one response as several records (one per content
+    block) that repeat the same message id and usage."""
+    import metadata
+    p = tmp_path / "t.jsonl"
+    usage = {"input_tokens": 100, "output_tokens": 40}
+    recs = []
+    for i in range(3):
+        r = _asst_record(usage=usage, tools=1)
+        r["message"]["id"] = "msg_1"
+        recs.append(r)
+    other = _asst_record(usage={"input_tokens": 7, "output_tokens": 3}, model="claude-haiku-4-5")
+    other["message"]["id"] = "msg_2"
+    _write_jsonl(p, recs + [other])
+    meta = metadata.compute_metadata(str(p))
+    assert meta["input_tokens"] == 107
+    assert meta["output_tokens"] == 43
+    assert meta["tool_calls"] == 3
+    assert meta["model"] == "claude-opus-4-7"
+
+
+def test_odd_record_shapes_are_skipped(tmp_path):
+    import metadata
+    p = tmp_path / "t.jsonl"
+    p.write_text("\n".join([
+        json.dumps({"type": "assistant", "message": ["not", "a", "dict"]}),
+        json.dumps({"type": "assistant", "message": {"usage": "nope"}}),
+        json.dumps(_asst_record()),
+    ]) + "\n", encoding="utf-8")
+    assert metadata.compute_metadata(str(p))["input_tokens"] == 10

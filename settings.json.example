@@ -1,7 +1,17 @@
 {
-  "_comment": "Add the SessionEnd block to ~/.claude/settings.json. The SessionStart block is OPTIONAL — it injects recent diary entries for the current project as a system message at session start. Adjust the absolute paths to match where you cloned this repo.",
+  "_comment": "Add the SessionEnd and PreCompact blocks to ~/.claude/settings.json. PreCompact is recommended: it writes an entry before each compaction, so long sessions keep their full story. The SessionStart block is OPTIONAL — it injects recent diary entries for the current project as a system message at session start. Adjust the absolute paths to match where you cloned this repo.",
   "hooks": {
     "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/claude-session-diary/capture.sh"
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
       {
         "hooks": [
           {

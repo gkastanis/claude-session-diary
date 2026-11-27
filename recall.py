@@ -3,13 +3,13 @@
 
 Reads the SessionStart hook event from stdin, resolves the project slug from
 the working directory, scans the last 30 days of diary files at ~/diary/, and
-emits the most recent K entries matching this project's slug as a
-systemMessage.
+emits the most recent K entries matching this project's slug as
+additionalContext for the model.
 
 The diary file is user-scoped (one file per day, all projects mixed). Recall
 filters by slug so SessionStart context stays focused on the current repo.
 
-Fails open: any error path emits no systemMessage and exits 0 — must never
+Fails open: any error path emits no context and exits 0 — must never
 block session start.
 """
 from __future__ import annotations
@@ -22,11 +22,20 @@ import subprocess
 import sys
 from pathlib import Path
 
-LOOKBACK_DAYS = int(os.environ.get("SESSION_DIARY_LOOKBACK_DAYS", "30"))
-MAX_ENTRIES = int(os.environ.get("SESSION_DIARY_RECALL_LIMIT", "5"))
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, default)))
+    except ValueError:
+        return default
+
+
+LOOKBACK_DAYS = _env_int("SESSION_DIARY_LOOKBACK_DAYS", 30)
+MAX_ENTRIES = _env_int("SESSION_DIARY_RECALL_LIMIT", 5)
 
 # Matches a section header line: "## HH:MM — slug"
 SECTION_RE = re.compile(r"^## (\d{2}:\d{2}) — (.+)$")
+# capture.py tags entries written at PreCompact; they still belong to the slug.
+PRECOMPACT_SUFFIX = " (before compact)"
 
 
 def slugify(text: str) -> str:
@@ -50,9 +59,11 @@ def resolve_project_slug(cwd: str) -> str:
 
 
 def emit(message: str | None) -> None:
+    # additionalContext reaches the model; a top-level systemMessage is only
+    # shown to the user (checked live with claude -p, 2026-11-27).
     out = {"continue": True, "suppressOutput": True}
     if message:
-        out["systemMessage"] = message
+        out["hookSpecificOutput"] = {"hookEventName": "SessionStart", "additionalContext": message}
     sys.stdout.write(json.dumps(out))
 
 
@@ -80,7 +91,10 @@ def parse_diary_file(path: Path, slug: str) -> list[tuple[str, str, str]]:
         if m:
             flush()
             current_time = m.group(1)
-            current_match = m.group(2).strip() == slug
+            heading = m.group(2).strip()
+            if heading.endswith(PRECOMPACT_SUFFIX):
+                heading = heading[: -len(PRECOMPACT_SUFFIX)]
+            current_match = heading == slug
             current_body = []
             continue
         if line.startswith("# "):
@@ -126,7 +140,7 @@ def format_message(slug: str, entries: list[tuple[str, str, str]]) -> str:
 def main(diary_dir: Path | None = None, today: _dt.date | None = None) -> int:
     try:
         event = json.load(sys.stdin)
-        cwd = event.get("cwd", "")
+        cwd = event.get("cwd", "") if isinstance(event, dict) else ""
     except Exception:
         emit(None)
         return 0

@@ -142,9 +142,9 @@ def test_main_emits_system_message(tmp_path, monkeypatch, capsys):
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
     assert out["continue"] is True
-    assert "systemMessage" in out
-    assert "myrepo" in out["systemMessage"]
-    assert "Did the thing." in out["systemMessage"]
+    assert "additionalContext" in out["hookSpecificOutput"]
+    assert "myrepo" in out["hookSpecificOutput"]["additionalContext"]
+    assert "Did the thing." in out["hookSpecificOutput"]["additionalContext"]
 
 
 def test_main_no_entries_emits_no_message(tmp_path, monkeypatch, capsys):
@@ -157,7 +157,7 @@ def test_main_no_entries_emits_no_message(tmp_path, monkeypatch, capsys):
     rc = recall.main(diary_dir=tmp_path, today=_dt.date(2026, 5, 13))
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert "systemMessage" not in out
+    assert "hookSpecificOutput" not in out
     assert out["continue"] is True
 
 
@@ -167,7 +167,7 @@ def test_main_bad_stdin_exits_cleanly(monkeypatch, capsys, tmp_path):
     rc = recall.main(diary_dir=tmp_path, today=_dt.date(2026, 5, 13))
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert "systemMessage" not in out
+    assert "hookSpecificOutput" not in out
 
 
 # --- helpers ---
@@ -181,3 +181,22 @@ class _StringIOJson:
         return self._buf.readline(*a, **kw)
     def __iter__(self):
         return iter(self._buf)
+
+
+def test_precompact_entries_belong_to_the_project(tmp_path):
+    import datetime as _dt
+    import recall
+    today = _dt.date.today()
+    (tmp_path / f"{today.isoformat()}.md").write_text(
+        f"# {today}\n\n## 10:00 — proj (before compact)\n\nDid A.\n\n## 11:00 — proj\n\nDid B.\n"
+        "\n## 12:00 — other (before compact)\n\nNot mine.\n", encoding="utf-8")
+    entries = recall.collect_entries(tmp_path, "proj", today, 30, 5)
+    assert [body for _, _, body in entries] == ["Did B.", "Did A."]
+
+
+def test_bad_env_numbers_fall_back(monkeypatch):
+    import recall
+    monkeypatch.setenv("SESSION_DIARY_RECALL_LIMIT", "lots")
+    assert recall._env_int("SESSION_DIARY_RECALL_LIMIT", 5) == 5
+    monkeypatch.setenv("SESSION_DIARY_RECALL_LIMIT", "-3")
+    assert recall._env_int("SESSION_DIARY_RECALL_LIMIT", 5) == 1

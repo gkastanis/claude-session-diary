@@ -93,8 +93,8 @@ def test_main_calls_diary_with_narrative(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "stdin", _StringIOJson(event))
     monkeypatch.delenv(capture.RECURSION_GUARD, raising=False)
     monkeypatch.setenv("SESSION_DIARY_METADATA", "0")
-    monkeypatch.setattr(capture, "read_transcript", lambda p: "transcript text")
-    monkeypatch.setattr(capture, "digest", lambda t, s: "Did some work today.")
+    monkeypatch.setattr(capture, "read_transcript", lambda p, start=0, end=None: "transcript text")
+    monkeypatch.setattr(capture, "digest", lambda t, s, prior=(): "Did some work today.")
 
     diary_calls = []
     monkeypatch.setattr(capture, "append_diary",
@@ -103,7 +103,7 @@ def test_main_calls_diary_with_narrative(monkeypatch, tmp_path):
     rc = capture.main()
     assert rc == 0
     assert len(diary_calls) == 1
-    assert diary_calls[0][1] == "Did some work today."
+    assert diary_calls[0][1] == "Did some work today.\n\n_session sid-test_"
 
 
 def test_main_appends_metadata_footer(monkeypatch, tmp_path):
@@ -117,9 +117,9 @@ def test_main_appends_metadata_footer(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "stdin", _StringIOJson(event))
     monkeypatch.delenv(capture.RECURSION_GUARD, raising=False)
     monkeypatch.delenv("SESSION_DIARY_METADATA", raising=False)
-    monkeypatch.setattr(capture, "read_transcript", lambda p: "transcript text")
-    monkeypatch.setattr(capture, "digest", lambda t, s: "Did the thing.")
-    monkeypatch.setattr(capture, "compute_metadata", lambda p: {"input_tokens": 100, "output_tokens": 50, "model": "claude-opus-4-7"})
+    monkeypatch.setattr(capture, "read_transcript", lambda p, start=0, end=None: "transcript text")
+    monkeypatch.setattr(capture, "digest", lambda t, s, prior=(): "Did the thing.")
+    monkeypatch.setattr(capture, "compute_metadata", lambda p, start=0, end=None: {"input_tokens": 100, "output_tokens": 50, "model": "claude-opus-4-7"})
 
     diary_calls = []
     monkeypatch.setattr(capture, "append_diary",
@@ -129,7 +129,7 @@ def test_main_appends_metadata_footer(monkeypatch, tmp_path):
     assert len(diary_calls) == 1
     body = diary_calls[0][1]
     assert body.startswith("Did the thing.")
-    assert "_100 in / 50 out · claude-opus-4-7_" in body
+    assert "_100 in / 50 out · claude-opus-4-7 · session sid_" in body
 
 
 def test_main_metadata_only_when_digest_empty(monkeypatch, tmp_path):
@@ -143,16 +143,16 @@ def test_main_metadata_only_when_digest_empty(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "stdin", _StringIOJson(event))
     monkeypatch.delenv(capture.RECURSION_GUARD, raising=False)
     monkeypatch.delenv("SESSION_DIARY_METADATA", raising=False)
-    monkeypatch.setattr(capture, "read_transcript", lambda p: "transcript text")
-    monkeypatch.setattr(capture, "digest", lambda t, s: "")
-    monkeypatch.setattr(capture, "compute_metadata", lambda p: {"input_tokens": 100, "output_tokens": 50, "model": "x"})
+    monkeypatch.setattr(capture, "read_transcript", lambda p, start=0, end=None: "transcript text")
+    monkeypatch.setattr(capture, "digest", lambda t, s, prior=(): "")
+    monkeypatch.setattr(capture, "compute_metadata", lambda p, start=0, end=None: {"input_tokens": 100, "output_tokens": 50, "model": "x"})
 
     diary_calls = []
     monkeypatch.setattr(capture, "append_diary",
                         lambda slug, narrative: diary_calls.append((slug, narrative)))
 
     capture.main()
-    assert diary_calls[0][1] == "_100 in / 50 out · x_"
+    assert diary_calls[0][1] == "_100 in / 50 out · x · session sid_"
 
 
 def test_main_disables_metadata_when_env_zero(monkeypatch, tmp_path):
@@ -165,10 +165,10 @@ def test_main_disables_metadata_when_env_zero(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "stdin", _StringIOJson(event))
     monkeypatch.delenv(capture.RECURSION_GUARD, raising=False)
     monkeypatch.setenv("SESSION_DIARY_METADATA", "0")
-    monkeypatch.setattr(capture, "read_transcript", lambda p: "transcript text")
-    monkeypatch.setattr(capture, "digest", lambda t, s: "Did the thing.")
+    monkeypatch.setattr(capture, "read_transcript", lambda p, start=0, end=None: "transcript text")
+    monkeypatch.setattr(capture, "digest", lambda t, s, prior=(): "Did the thing.")
     # If compute_metadata is invoked despite the env disable, fail loudly.
-    def boom(p):
+    def boom(p, start=0, end=None):
         raise AssertionError("compute_metadata should not be called when SESSION_DIARY_METADATA=0")
     monkeypatch.setattr(capture, "compute_metadata", boom)
 
@@ -177,7 +177,7 @@ def test_main_disables_metadata_when_env_zero(monkeypatch, tmp_path):
                         lambda slug, narrative: diary_calls.append((slug, narrative)))
 
     capture.main()
-    assert diary_calls[0][1] == "Did the thing."
+    assert diary_calls[0][1] == "Did the thing.\n\n_session sid_"
 
 
 def test_main_metadata_failure_does_not_block_narrative(monkeypatch, tmp_path):
@@ -191,9 +191,9 @@ def test_main_metadata_failure_does_not_block_narrative(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "stdin", _StringIOJson(event))
     monkeypatch.delenv(capture.RECURSION_GUARD, raising=False)
     monkeypatch.delenv("SESSION_DIARY_METADATA", raising=False)
-    monkeypatch.setattr(capture, "read_transcript", lambda p: "transcript text")
-    monkeypatch.setattr(capture, "digest", lambda t, s: "Important narrative.")
-    def boom(p):
+    monkeypatch.setattr(capture, "read_transcript", lambda p, start=0, end=None: "transcript text")
+    monkeypatch.setattr(capture, "digest", lambda t, s, prior=(): "Important narrative.")
+    def boom(p, start=0, end=None):
         raise RuntimeError("metadata blew up")
     monkeypatch.setattr(capture, "compute_metadata", boom)
 
@@ -202,7 +202,7 @@ def test_main_metadata_failure_does_not_block_narrative(monkeypatch, tmp_path):
                         lambda slug, narrative: diary_calls.append((slug, narrative)))
 
     capture.main()
-    assert diary_calls[0][1] == "Important narrative."
+    assert diary_calls[0][1] == "Important narrative.\n\n_session sid_"
 
 
 def test_main_calls_diary_even_with_empty_narrative(monkeypatch, tmp_path):
@@ -216,8 +216,8 @@ def test_main_calls_diary_even_with_empty_narrative(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "stdin", _StringIOJson(event))
     monkeypatch.delenv(capture.RECURSION_GUARD, raising=False)
     monkeypatch.setenv("SESSION_DIARY_METADATA", "0")
-    monkeypatch.setattr(capture, "read_transcript", lambda p: "transcript text")
-    monkeypatch.setattr(capture, "digest", lambda t, s: "")
+    monkeypatch.setattr(capture, "read_transcript", lambda p, start=0, end=None: "transcript text")
+    monkeypatch.setattr(capture, "digest", lambda t, s, prior=(): "")
 
     diary_calls = []
     monkeypatch.setattr(capture, "append_diary",
@@ -250,3 +250,25 @@ class _StringIOJson:
         return self._buf.readline(*a, **kw)
     def __iter__(self):
         return iter(self._buf)
+
+
+def test_parallel_appends_write_one_day_header(tmp_path):
+    import subprocess
+    import sys as _sys
+    root = Path(__file__).resolve().parent.parent
+    code = ("import sys, pathlib; sys.path.insert(0, sys.argv[1]); import diary; "
+            "diary.append_entry('s' + sys.argv[3], 'Entry ' + sys.argv[3], diary_dir=pathlib.Path(sys.argv[2]))")
+    procs = [subprocess.Popen([_sys.executable, "-c", code, str(root), str(tmp_path), str(i)],
+                              stderr=subprocess.DEVNULL) for i in range(8)]
+    assert all(p.wait() == 0 for p in procs)
+    today = _dt.date.today().isoformat()
+    body = (tmp_path / f"{today}.md").read_text(encoding="utf-8")
+    assert body.count(f"# {today}\n") == 1
+    assert body.count("\n## ") == 8
+
+
+def test_append_entry_reports_failure(tmp_path, monkeypatch):
+    import diary
+    assert diary.append_entry("slug", "Text.", diary_dir=tmp_path) is True
+    monkeypatch.setattr(Path, "mkdir", lambda self, *a, **kw: (_ for _ in ()).throw(OSError("x")))
+    assert diary.append_entry("slug", "Text.", diary_dir=tmp_path / "blocked") is False
