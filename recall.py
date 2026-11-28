@@ -162,7 +162,7 @@ def radar_context(cwd):
             items, checked = radar.cached_context_items(conn, identity, deadline)
         lines = radar.format_lines(items[:_env_int("SESSION_DIARY_RADAR_LIMIT", 5)])
         if lines:
-            freshness = _dt.datetime.fromisoformat(checked).astimezone().strftime("%Y-%m-%d %H:%M") if checked else "unknown"
+            freshness = _dt.datetime.fromisoformat(checked.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M") if checked else "unknown"
             return f"Loose ends in this repo (ledger, checked {freshness}):\n" + "\n".join(lines)
     except Exception:
         pass

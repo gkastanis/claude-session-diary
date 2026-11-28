@@ -2,6 +2,8 @@
 
 A SessionEnd and PreCompact hook for [Claude Code](https://claude.com/claude-code) that distills each session transcript into a one-paragraph diary entry and appends it to a daily markdown file at `~/diary/YYYY-MM-DD.md`.
 
+The same hook also keeps a local SQLite ledger of what each session did (git actions, edited files, failed tool calls). The `diary` command reads it: `diary radar` lists unfinished work (uncommitted, unpushed, unmerged) with the session that left it, and `diary friction` ranks errors that keep coming back. See [Ledger and radar](#ledger-and-radar-v2) and [Friction ledger](#friction-ledger-v2-slice-2).
+
 ```
 # 2026-05-13
 
@@ -43,6 +45,7 @@ On `SessionEnd` (and, if you add the optional hook, on `PreCompact`):
 3. Runs a Claude Haiku digest over it (a bare headless `claude -p` call: no settings, MCP servers, tools or slash commands).
 4. Asks for a 1-3 sentence narrative of what was actually worked on.
 5. Appends that narrative to today's diary file under a `## HH:MM — <project-slug>` section. Entries written at `PreCompact` get the slug `<project-slug> (before compact)`.
+6. Archives the transcript as a private gzip file and records the session's facts in the SQLite ledger, without a model call (see [Ledger and radar](#ledger-and-radar-v2)).
 
 One session can be digested several times: once per compaction, then at session end. Each digest reads only the part of the transcript written since the previous one, and gets the earlier entries of the session as context, so the entries build on each other instead of repeating. The byte offset and the last few entries are kept per session in `~/.local/state/claude-session-diary/<session-id>.json`.
 
@@ -393,17 +396,28 @@ cd ~/projects/claude-session-diary
 python3 -m pytest -q
 ```
 
-The tests cover the diary's file shape, fail-open semantics, and the `capture.main()` wire-up. They do not invoke the Claude CLI.
+The tests need only Python and git. They cover the diary's file shape, fail-open semantics and the `capture.main()` wire-up, transcript extraction and secret redaction, the ledger schema and migrations, radar checks against real temporary git repositories, friction signatures and recoveries, and the hint hook. They never call the Claude CLI or touch your real diary, state or archive directories. CI runs the suite on Python 3.10 and 3.12 for every push and pull request.
+
+To contribute, open an issue or a pull request against `main`. Keep the code stdlib only, keep every hook fail-open, and add a test with each change.
 
 ## Layout
 
 ```
-capture.sh        # SessionEnd/PreCompact hook entrypoint — fire-and-forget wrapper
-capture.py        # Digest pipeline: stdin → Haiku → narrative + metadata footer
+capture.sh        # SessionEnd/PreCompact hook entrypoint (fire-and-forget wrapper)
+capture.py        # Digest pipeline: transcript to Haiku narrative plus metadata footer, then ledger
 diary.py          # Append-only writer for ~/diary/YYYY-MM-DD.md
-metadata.py       # Transcript JSONL → token/duration/tool stats
+metadata.py       # Transcript JSONL to token, duration and tool stats
 recall.sh         # OPTIONAL SessionStart hook entrypoint
-recall.py         # Project-scoped diary parser → additionalContext
+recall.py         # Project-scoped diary entries and radar items as additionalContext
+archive.py        # Private gzip archive of transcripts
+extract.py        # Deterministic transcript extraction: git actions, edits, tool errors, redaction
+ledger.py         # SQLite ledger: schema, ingestion, friction queries, notes
+radar.py          # Loose-end checks (uncommitted, unpushed, not merged) and radar cache
+cli.py            # The diary command: radar, dismiss, backfill, friction
+diary             # Executable wrapper for cli.py
+hint.sh           # OPTIONAL PostToolUseFailure hook entrypoint
+hint.py           # Looks up a failing call's signature and returns the user's note
+docs/v2/          # Design notes for the ledger, radar and friction slices
 tests/            # pytest suite
 settings.json.example
 ```
