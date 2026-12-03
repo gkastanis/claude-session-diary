@@ -327,6 +327,10 @@ def record_ledger(transcript_path, session_id, offset, end, diary_written=False)
     """A ledger failure must never alter the diary checkpoint or hook result."""
     if os.environ.get("SESSION_DIARY_LEDGER", "1") == "0":
         return
+    if not transcript_path or not os.path.isfile(transcript_path):
+        # The session ended before Claude Code wrote a transcript.
+        log("ledger_skipped", session_id=session_id, reason="no_transcript")
+        return
     try:
         from archive import archive
         from extract import extract

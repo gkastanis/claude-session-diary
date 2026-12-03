@@ -196,3 +196,11 @@ def test_capture_refreshes_cache_for_session_and_event_repos(tmp_path):
         keys = {row[0] for row in conn.execute("SELECT DISTINCT repo_key FROM radar_cache")}
         assert keys == {str(session_repo / ".git"), str(event_repo / ".git")}
         assert all(radar.cached_items(conn, key) for key in keys)
+
+
+def test_capture_missing_transcript_skips_ledger(tmp_path, monkeypatch, capsys):
+    missing = tmp_path / "never-written.jsonl"
+    capture.record_ledger(str(missing), "sid", 0, None)
+    err = capsys.readouterr().err
+    assert "ledger_skipped" in err and "no_transcript" in err
+    assert "ledger_failed" not in err and "archive_failed" not in err

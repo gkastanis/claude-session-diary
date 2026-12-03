@@ -586,3 +586,49 @@ def test_note_cli_real_process(tmp_path):
     assert exported['sig_id'] == sig and exported['note'] == 'Read before editing.'
     assert 'note cleared' in run('note', sig, '--clear')
     assert run('--noted', 'export') == ''
+
+
+@pytest.mark.parametrize("output", [
+    "const fault = (message, code = INVALID_PRESET, status = 400) => Object.assign(new Error(message), { code, status });",
+    "!function(t,e){throw new ReferenceError(x)}" + "x" * 2600,
+    "12:const usage = 'Usage: tool direct'",
+    "#items => $errors,",
+    "116:| later | Spec questions: unknown answer settings",
+    "harness/lib/media.mjs:88:  checked(await probe(file), 'probe failed')",
+    "41:Updated demo-site to example/lib 1.2 and fixed the failed test",
+    "x" * 2001 + " error",
+])
+def test_signature_skips_program_text(output):
+    assert extract.error_signature("Exit code 1\n" + output, "Bash") is None
+    picked = extract.error_signature("Exit code 1\n" + output + "\nerror: real cause", "Bash")
+    assert picked["sig_text"] == "error: real cause"
+
+
+@pytest.mark.parametrize("line", [
+    "src/app.py:12: error: Incompatible types",
+    "main.c:3:5: error: expected ';'",
+    "10:22:33 FAILED locator.click: Timeout 5000ms exceeded",
+    "run.sh:4: command not found: frobnicate",
+    "(eval):1: == not found",
+    "ValueError: not enough values to unpack",
+    "ls: cannot access 'x': No such file or directory",
+    "app.rb:3:in `<main>': undefined method `foo' for nil:NilClass (NoMethodError)",
+    "deploy.zsh:12: parse error near `)'",
+    "deploy.zsh:5: = not found",
+    "./run.sh:4: unknown option: --x",
+    "tests/a.py:12: Failed: DID NOT RAISE",
+    "x.php:12: Uncaught TypeError: foo",
+    "Makefile.am:12: recipe for target all failed",
+    "notes.txt:3: errors found",
+    "Error: config {a => 1} invalid",
+    "NoMethodError: undefined method x for {:a=>1}",
+    "PHP Fatal error: Uncaught array ( 'a' => 1 )",
+])
+def test_signature_keeps_real_errors(line):
+    assert extract.error_signature("Exit code 1\n" + line, "Bash") is not None
+
+
+def test_signature_keeps_long_real_error():
+    line = "Failed to execute command `cd /var/www/html && " + "vendor/bin/phpunit --filter X " * 20 + "`: exit status 1"
+    assert 500 < len(line) < 2000
+    assert extract.error_signature("Exit code 1\n" + line, "Bash") is not None

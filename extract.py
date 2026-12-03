@@ -273,6 +273,42 @@ def redact_command(command, limit=200):
         return redact_text(command, limit)
     return " ".join(parts)[:limit]
 
+_ERROR_WORD = re.compile(
+    r"error|unknown|not found|invalid|denied|fatal|failed|no such|cannot|unrecognized|usage|refus", re.I)
+# Source code or data printed by a failing command (grep -n hits, minified
+# JS) often contains an error word without being the error message.
+_CODE_LINE = re.compile(r"^(?:!?function\b|(?:const|let|var|import|export|return|def|class|throw|new)\s)")
+_ERROR_START = re.compile(r"^(?:PHP\s+)?(?:\w*(?:error|exception)|fatal|warning)\b", re.I)
+# "N:" as printed by grep -n of one file; "10:22:33" timestamps are not.
+_LINE_PREFIX = re.compile(r"^\d+:(?!\d)")
+# "path.ext:N:" as printed by grep -n, but also by interpreters and shells.
+_FILE_PREFIX = re.compile(r"^[\w./-]+\.\w+:\d+:(?!\d)")
+_PREFIXED_ERROR = re.compile(
+    r"\s*(?:\d+:\s*)?(?:errors?|fatal|warning|command not found|no such file|permission denied|cannot"
+    r"|[A-Z]\w*(?:Error|Exception))\b", re.I)
+_FILE_ERROR = re.compile(
+    r"\b[A-Z]\w*(?:Error|Exception)\b|parse error|not found|unknown option|\bfailed\b|Failed:|errors? found")
+_CODE_MARK = re.compile(
+    r"\bawait\b|\bfunction\b|=>|[;{]\s*$|^\s*(?:const|let|var|return|if|for|public|private|protected|static)\b")
+MAX_ERROR_LINE = 2000
+
+
+def _is_error_line(line):
+    """True for a Bash output line that reads as the error message."""
+    if len(line) > MAX_ERROR_LINE or re.match(r"^\s*\d+\s+(?:errors?|warnings?)\b", line, re.I):
+        return False
+    prefix = _LINE_PREFIX.match(line)
+    if prefix:
+        return bool(_PREFIXED_ERROR.match(line[prefix.end():]))
+    prefix = _FILE_PREFIX.match(line)
+    if prefix:
+        rest = line[prefix.end():]
+        return bool(_PREFIXED_ERROR.match(rest) or (_FILE_ERROR.search(rest) and not _CODE_MARK.search(rest)))
+    if _CODE_LINE.search(line) or ("=>" in line and not _ERROR_START.match(line)):
+        return False
+    return bool(_ERROR_WORD.search(line))
+
+
 def error_signature(error, tool):
     """Shared transcript/hook signature, or None for an uninformative exit."""
     text = _ANSI.sub("", _string(error)).strip()
@@ -282,9 +318,7 @@ def error_signature(error, tool):
     line = lines[0]
     cli = tool == "Bash" and re.match(r"Exit code \d+", line)
     if cli:
-        line = next((line for line in lines[1:] if not re.match(r"^\s*\d+\s+(?:errors?|warnings?)\b", line, re.I) and re.search(
-            r"error|unknown|not found|invalid|denied|fatal|failed|no such|cannot|unrecognized|usage|refus",
-            line, re.I)), None)
+        line = next((line for line in lines[1:] if _is_error_line(line)), None)
         if line is None:
             return None
     if (("PreToolUse" in text and ("hook error" in text or "BLOCKED" in text))
