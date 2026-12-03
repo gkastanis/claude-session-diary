@@ -137,6 +137,38 @@ def format_message(slug: str, entries: list[tuple[str, str, str]]) -> str:
     return "\n".join(lines)
 
 
+def radar_context(cwd):
+    if os.environ.get("SESSION_DIARY_LEDGER", "1") == "0":
+        return ""
+    try:
+        import ledger
+        import radar
+        from contextlib import closing
+        if not ledger.ledger_path().is_file():
+            return ""
+        import time
+        import sqlite3
+        deadline = time.monotonic() + 0.3
+        identity = radar.local_checkout(cwd)
+        if identity is None:
+            return ""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return ""
+        with closing(sqlite3.connect(ledger.ledger_path().resolve().as_uri() + "?mode=ro",
+                                     uri=True, timeout=remaining)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 100)
+            items, checked = radar.cached_context_items(conn, identity, deadline)
+        lines = radar.format_lines(items[:_env_int("SESSION_DIARY_RADAR_LIMIT", 5)])
+        if lines:
+            freshness = _dt.datetime.fromisoformat(checked.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M") if checked else "unknown"
+            return f"Loose ends in this repo (ledger, checked {freshness}):\n" + "\n".join(lines)
+    except Exception:
+        pass
+    return ""
+
+
 def main(diary_dir: Path | None = None, today: _dt.date | None = None) -> int:
     try:
         event = json.load(sys.stdin)
@@ -154,14 +186,13 @@ def main(diary_dir: Path | None = None, today: _dt.date | None = None) -> int:
     try:
         entries = collect_entries(diary_dir, slug, today, LOOKBACK_DAYS, MAX_ENTRIES)
     except Exception:
-        emit(None)
-        return 0
+        entries = []
 
-    if not entries:
-        emit(None)
-        return 0
-
-    emit(format_message(slug, entries))
+    parts = [format_message(slug, entries)] if entries else []
+    context = radar_context(cwd)
+    if context:
+        parts.append(context)
+    emit("\n\n".join(parts) or None)
     return 0
 
 
