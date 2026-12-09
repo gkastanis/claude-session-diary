@@ -122,9 +122,9 @@ def collect_entries(diary_dir: Path, slug: str, today: _dt.date,
         path = diary_dir / f"{day.isoformat()}.md"
         if not path.is_file():
             continue
-        # parse_diary_file returns sections in file order (chronological within
-        # the day). Reverse so newest-of-day comes first.
-        day_entries = list(reversed(parse_diary_file(path, slug)))
+        # Remote entries can be appended after newer local entries. Reversing
+        # first keeps the newest entry first when two share a minute.
+        day_entries = sorted(reversed(parse_diary_file(path, slug)), key=lambda entry: entry[1], reverse=True)
         collected.extend(day_entries)
         if len(collected) >= max_entries:
             break

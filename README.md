@@ -267,6 +267,12 @@ the diary digest, archive and ledger pipeline. The remote machine needs
 `rsync` installed (native Windows OpenSSH alone is insufficient). Configure
 an SSH host alias with non-interactive access.
 Only direct project transcripts are mirrored, excluding subagent trees.
+Remote hosts are trusted like the local machine: your own machines with SSH
+access. Pull must still prevent remote files from changing local permissions,
+writing outside the mirror or forging diary sections, and must bound digest
+retries and preserve session offsets. Mirrors and state directories are private
+(`0700`); pull creates private files (`0600`) under umask `077`. Rsync copies
+only regular files and directories, enforcing these modes.
 
 Set `SESSION_DIARY_REMOTES` to space-separated SSH aliases, or pass repeatable
 `--host` options. `SESSION_DIARY_REMOTE_DIR` defaults to
@@ -276,7 +282,8 @@ which defaults to `~/.local/state/claude-session-diary`. Pull checkpoints and
 the lock live in `<state dir>/remote-pull/` (`state.json` and `lock`), protected
 from capture checkpoint pruning. Seeded capture checkpoints remain directly
 in `<state dir>/<session-id>.json`. `SESSION_DIARY_LOG`, if
-set, receives capture stdout and stderr; pull logs JSON lines to stderr.
+set, receives capture stdout and stderr; an append-open failure aborts before
+any capture or checkpoint changes. Pull logs JSON lines to stderr.
 Remote entries use the transcript's last timestamp in local time and add
 `@<host>` to the project heading via `SESSION_DIARY_ENTRY_TS` and
 `SESSION_DIARY_HOST`.
@@ -291,10 +298,11 @@ PATH=/home/you/.local/bin:/usr/local/bin:/usr/bin:/bin
 
 The default idle threshold is 30 minutes (`--idle-minutes` overrides it).
 A host with no pull-state keys must first be seeded with `--seed`; otherwise
-pull skips it and prints instructions. Use `--all` to bypass this guard and
-digest all eligible historical sessions instead. `--dry-run` syncs into a
-temporary mirror and prints eligible sessions without changing persistent
-mirrors or state. `--seed --dry-run` prints how many transcripts would be seeded,
+pull skips it before transfer and prints instructions. Use `--all` to bypass
+this guard and digest all eligible historical sessions instead. `--dry-run` syncs into a
+temporary mirror and prints `Would capture <key>` or `Would skip headless <key>`
+for eligible sessions without changing persistent mirrors or state.
+`--seed --dry-run` prints how many transcripts would be seeded,
 including active ones. Overlapping pulls exit without doing work.
 
 Exit codes are 0 for success, 1 for transfer or capture failures, and 2 when
@@ -302,13 +310,19 @@ any host is unseeded (2 takes precedence over 1). Rsync exits 23 and 24 are
 logged as partial transfers and the available transcripts are still selected,
 except during `--seed`, where they fail the seed so no old transcript is missed.
 Capture exit 3 (the digest call failed, for example a usage limit) is retried on
-every later pull. Other failures retry too, but after three at the same
-transcript size pull logs and prints that it gave up and checkpoints that size.
+every later pull for up to 48 hours at the same transcript size. The first
+failed attempt after that window (never a skipped run, such as time offline)
+makes pull checkpoint that size and reports `remote_capture_gave_up` with reason
+`exit3_48h`. A size change, success or another failure resets the window.
+Other failures retry too, but after three at the same transcript size pull
+logs and prints that it gave up and checkpoints that size.
 Growth starts a fresh attempt count.
 
-Headless `claude -p` sessions (every transcript line has entrypoint `sdk-cli`,
+Headless `claude -p` sessions (every user/assistant message has entrypoint `sdk-cli`,
 for example scheduled scripts) are checkpointed without a digest: they are not
 interactive work, and a digest of one tends to follow its prompt instead.
+A message missing its entrypoint, as in older Claude Code, makes a session
+non-headless. Other record types do not affect this check.
 
 To import old sessions into the ledger without generating historical digests,
 seed first, then backfill once using the same state directory:
@@ -316,15 +330,17 @@ seed first, then backfill once using the same state directory:
 ```bash
 export SESSION_DIARY_STATE_DIR="$HOME/.local/state/claude-session-diary"
 diary pull --host example-host --seed
-diary backfill --projects "$HOME/.local/share/claude-session-diary/remote/example-host"
+diary backfill --projects "$HOME/.local/share/claude-session-diary/remote/example-host" --host example-host
 ```
 
 Use your configured mirror root in the backfill path if you changed it.
 Seeding checkpoints all mirrored sessions, including active ones, without
 overwriting existing per-session capture state. Later pulls capture growth.
 Backfill populates the ledger and archive only, with no diary digests.
-Radar cannot check git state for repositories that exist only on the other
-machine.
+`--host` keeps backfilled sessions apart from local checkouts, as pull does:
+their events are recorded without a local repository, even when the other
+machine uses the same path. Radar therefore does not check git state for
+sessions from the other machine.
 
 ## Friction ledger (v2 slice 2)
 

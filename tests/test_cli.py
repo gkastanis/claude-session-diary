@@ -95,3 +95,21 @@ def test_radar_age_filter_all_and_repo_combination(tmp_path):
         assert result.returncode == 0
         assert "untracked files" in result.stdout
         assert "more older" not in result.stdout
+
+
+def test_backfill_host_never_links_local_repo(tmp_path):
+    # The remote cwd is a real local checkout: --host must still keep them apart.
+    repo = init_repo(tmp_path / "repo")
+    project = tmp_path / "mirror" / "project"
+    project.mkdir(parents=True)
+    _write(project / "remote-sid.jsonl", _pair("git commit -m test", "[main abc1234] test", cwd=str(repo)))
+    archives = tmp_path / "archives"
+    archives.mkdir()
+    import os
+    env_db = tmp_path / "ledger.db"
+    result = subprocess.run([str(ROOT / "diary"), "backfill", "--projects", str(project.parent),
+                             "--archive", str(archives), "--host", "example-host"],
+                            text=True, capture_output=True, timeout=10,
+                            env=dict(os.environ, SESSION_DIARY_LEDGER_DB=str(env_db)))
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["repos"] == 0

@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -36,7 +37,12 @@ def append_entry(slug: str, narrative: str, diary_dir: Path | None = None) -> bo
     write failed.
     """
     try:
-        if not narrative or not narrative.strip():
+        if not narrative:
+            return True
+        narrative = "".join(ch for ch in narrative if ch == "\n" or ch.isprintable())
+        narrative = "\n".join(re.sub(r"^[\s#]+", "", line).strip() if line.strip().startswith("#") else line
+                              for line in narrative.split("\n"))
+        if not narrative.strip():
             return True
         if diary_dir is None:
             diary_dir = Path.home() / "diary"
@@ -48,6 +54,9 @@ def append_entry(slug: str, narrative: str, diary_dir: Path | None = None) -> bo
         entry_ts = os.environ.get("SESSION_DIARY_ENTRY_TS")
         if entry_ts:
             try:
+                # Normalize for Python 3.10's fractional-second parser.
+                entry_ts = re.sub(r"(\d{2}:\d{2}:\d{2})\.(\d+)",
+                                  lambda match: match[1] + "." + (match[2] + "000000")[:6], entry_ts)
                 local = _dt.datetime.fromisoformat(
                     entry_ts.removesuffix("Z") + ("+00:00" if entry_ts.endswith("Z") else "")
                 ).astimezone()

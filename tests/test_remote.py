@@ -13,6 +13,7 @@ import pytest
 import cli
 import capture
 import remote
+import state_paths
 
 
 @pytest.fixture
@@ -46,7 +47,7 @@ sys.exit(int(os.environ.get("CAPTURE_EXIT", "0")))
         host = argv[-2].split(":", 1)[0]
         source = tmp_path / "source" / host
         if source.exists():
-            # rsync -a preserves mtimes and copies only direct transcript children.
+            # Mirror mtimes and copy only direct transcript children.
             for path in source.glob("*/*.jsonl"):
                 destination = Path(argv[-1]) / path.parent.name / path.name
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -72,6 +73,303 @@ sys.exit(int(os.environ.get("CAPTURE_EXIT", "0")))
     return SimpleNamespace(runner=runner, calls=calls, transcript=transcript,
                            state=state, records=records, root=tmp_path,
                            state_dir=Path(os.environ["SESSION_DIARY_STATE_DIR"]))
+
+
+def test_private_permissions_and_umask_restored(setup_pull):
+    s = setup_pull
+    s.transcript()
+    s.state_dir.mkdir(mode=0o755)
+    mirror = s.root / "mirror"
+    mirror.mkdir(mode=0o755)
+    (mirror / "example-host").mkdir(mode=0o755)
+    previous = os.umask(0o022)
+    try:
+        assert remote.pull(["example-host"], seed=True, runner=s.runner) == 0
+        current = os.umask(0o022)
+        assert current == 0o022
+        for path in (mirror, mirror / "example-host", s.state_dir,
+                     s.state_dir / "remote-pull"):
+            assert path.stat().st_mode & 0o777 == 0o700
+        for path in (s.state_dir / "session.json", s.root / "capture.log",
+                     s.state_dir / "remote-pull/state.json", s.state_dir / "remote-pull/lock"):
+            assert path.stat().st_mode & 0o777 == 0o600
+    finally:
+        os.umask(previous)
+
+
+def test_rsync_absolute_destination_separator_and_timeout(setup_pull, monkeypatch, capsys):
+    s = setup_pull
+    monkeypatch.chdir(s.root)
+    monkeypatch.setenv("SESSION_DIARY_REMOTE_DIR", "-backup:mirror")
+    def runner(argv, **kwargs):
+        assert argv[-3] == "--"
+        assert Path(argv[-1]).is_absolute()
+        assert kwargs["timeout"] == 1800
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+    assert remote.pull(["example-host"], all=True, runner=runner) == 1
+    assert not s.state()
+    assert '"event": "remote_pull_failed"' in capsys.readouterr().err
+
+
+def test_exit3_gives_up_after_48h(setup_pull, monkeypatch, capsys):
+    s = setup_pull
+    path = s.transcript()
+    clock = time.time()
+    monkeypatch.setattr(remote.time, "time", lambda: clock)
+    monkeypatch.setenv("CAPTURE_EXIT", "3")
+    assert remote.pull(["example-host"], all=True, runner=s.runner) == 1
+    clock += 48 * 3600 - 1
+    assert remote.pull(["example-host"], all=True, runner=s.runner) == 1
+    assert s.state()["example-host/session"]["size"] == 0
+    clock += 1
+    assert remote.pull(["example-host"], all=True, runner=s.runner) == 1
+    assert s.state()["example-host/session"] == {"size": path.stat().st_size}
+    assert remote.pull(["example-host"], all=True, runner=s.runner) == 0
+    # The give-up follows a third, failed attempt, never a skipped one.
+    assert len(s.records()) == 3
+    output = capsys.readouterr()
+    assert '"reason": "exit3_48h"' in output.err
+    assert "gave up" in output.out
+
+
+def test_exit3_offline_gap_still_retries(setup_pull, monkeypatch):
+    s = setup_pull
+    path = s.transcript()
+    clock = time.time()
+    monkeypatch.setattr(remote.time, "time", lambda: clock)
+    monkeypatch.setenv("CAPTURE_EXIT", "3")
+    assert remote.pull(["example-host"], all=True, runner=s.runner) == 1
+    # Both machines were off for three days; the usage limit has since reset.
+    clock += 72 * 3600
+    monkeypatch.setenv("CAPTURE_EXIT", "0")
+    assert remote.pull(["example-host"], all=True, runner=s.runner) == 0
+    assert len(s.records()) == 2
+    assert s.state()["example-host/session"]["size"] == path.stat().st_size
+
+
+@pytest.mark.parametrize("reset", ["growth", "success", "other_failure"])
+def test_exit3_window_resets(setup_pull, monkeypatch, reset):
+    s = setup_pull
+    path = s.transcript()
+    clock = time.time()
+    monkeypatch.setattr(remote.time, "time", lambda: clock)
+    monkeypatch.setenv("CAPTURE_EXIT", "3")
+    remote.pull(["example-host"], all=True, runner=s.runner)
+    clock += 47 * 3600
+    if reset == "growth":
+        s.transcript(text=path.read_text() + '{}\n')
+    else:
+        monkeypatch.setenv("CAPTURE_EXIT", "0" if reset == "success" else "1")
+        remote.pull(["example-host"], all=True, runner=s.runner)
+        monkeypatch.setenv("CAPTURE_EXIT", "3")
+        if reset == "success":
+            s.transcript(text=path.read_text() + '{}\n')
+    remote.pull(["example-host"], all=True, runner=s.runner)
+    clock += 2 * 3600
+    remote.pull(["example-host"], all=True, runner=s.runner)
+    assert s.state()["example-host/session"]["size"] < path.stat().st_size
+    assert s.state()["example-host/session"]["exit3"]["first_failure"] == clock - 2 * 3600
+
+
+@pytest.mark.parametrize("change", ["shrink", "active"])
+def test_exit3_size_reset_before_unchanged_or_idle_skip(setup_pull, monkeypatch, change):
+    s = setup_pull
+    path = s.transcript()
+    original = path.read_text()
+    assert remote.pull(["example-host"], all=True, runner=s.runner) == 0
+    completed = path.stat().st_size
+    grown = original + '{}\n'
+    clock = time.time()
+    monkeypatch.setattr(remote.time, "time", lambda: clock)
+    monkeypatch.setenv("CAPTURE_EXIT", "3")
+    s.transcript(text=grown)
+    assert remote.pull(["example-host"], runner=s.runner) == 1
+    clock += 24 * 3600
+    s.transcript(text=original if change == "shrink" else grown + '{}\n',
+                 age=3600 if change == "shrink" else 0)
+    assert remote.pull(["example-host"], runner=s.runner) == 0
+    assert "exit3" not in s.state()["example-host/session"]
+    clock += 25 * 3600
+    s.transcript(text=grown)
+    assert remote.pull(["example-host"], runner=s.runner) == 1
+    assert s.state()["example-host/session"]["size"] == completed
+    assert s.state()["example-host/session"]["exit3"]["first_failure"] == clock
+
+
+def test_pruned_capture_checkpoint_restored_before_capture(setup_pull, monkeypatch):
+    s = setup_pull
+    path = s.transcript()
+    remote.pull(["example-host"], seed=True, runner=s.runner)
+    size = path.stat().st_size
+    checkpoint = s.state_dir / "session.json"
+    checkpoint.unlink()
+    s.transcript(text=path.read_text() + '{}\n')
+    def run(argv, **kwargs):
+        assert checkpoint.exists(), "pruned checkpoint must be restored before capture"
+        assert json.loads(checkpoint.read_text()) == {"offset": size, "entries": []}
+        return SimpleNamespace(returncode=3)
+    monkeypatch.setattr(remote.subprocess, "run", run)
+    assert remote.pull(["example-host"], runner=s.runner) == 1
+
+
+@pytest.mark.parametrize("records,headless", [
+    ([{"type": "user", "entrypoint": "sdk-cli"}, {"type": "assistant"}], False),
+    ([{"type": "user", "entrypoint": "sdk-cli"}, {"type": "assistant", "entrypoint": "sdk-cli"},
+      {"type": "summary", "entrypoint": "cli"}], True),
+    ([{"type": "summary", "entrypoint": "sdk-cli"}], False),
+])
+def test_headless_requires_every_message_entrypoint(tmp_path, records, headless):
+    path = tmp_path / "session.jsonl"
+    path.write_text(''.join(json.dumps(r) + '\n' for r in records))
+    assert remote.transcript_context(path)[2] is headless
+
+
+def test_dry_run_reports_headless(setup_pull, capsys):
+    s = setup_pull
+    s.transcript(text='{"type":"user","entrypoint":"sdk-cli"}\n')
+    assert remote.pull(["example-host"], all=True, dry_run=True, runner=s.runner) == 0
+    output = capsys.readouterr().out
+    assert "Would skip headless example-host/session" in output
+    assert "Would capture" not in output
+    assert not s.records() and not s.state()
+
+
+@pytest.mark.parametrize("cwd", [None, ""])
+def test_empty_remote_context_and_timestamp(setup_pull, cwd):
+    s = setup_pull
+    record = {"type": "user", "timestamp": "2026-12-08T21:40:05Z"}
+    if cwd is not None:
+        record["cwd"] = cwd
+    s.transcript(text=json.dumps(record) + '\n{"timestamp":""}\n')
+    assert remote.pull(["example-host"], all=True, runner=s.runner) == 0
+    assert s.records()[0]["event"]["cwd"] == ""
+    assert s.records()[0]["ts"] == "2026-12-08T21:40:05Z"
+
+
+@pytest.mark.parametrize("stage", ["stat", "read"])
+@pytest.mark.parametrize("error", [OSError, UnicodeDecodeError, ValueError])
+def test_transcript_errors_continue(setup_pull, monkeypatch, capsys, stage, error):
+    s = setup_pull
+    s.transcript("broken")
+    s.transcript("good")
+    s.transcript("other", host="example-host-b")
+    exc = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid") if error is UnicodeDecodeError else error("broken")
+    original = Path.stat if stage == "stat" else remote.transcript_context
+    scanning = False
+    def runner(argv, **kwargs):
+        nonlocal scanning
+        scanning = False
+        result = s.runner(argv, **kwargs)
+        scanning = True
+        return result
+    def fail(path, *args, **kwargs):
+        if scanning and path.name == "broken.jsonl" and "mirror" in path.parts:
+            raise exc
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path if stage == "stat" else remote,
+                        "stat" if stage == "stat" else "transcript_context", fail)
+    assert remote.pull(["example-host", "example-host-b"], all=True, runner=runner) == 1
+    assert {r["event"]["session_id"] for r in s.records()} == {"good", "other"}
+    output = capsys.readouterr()
+    events = [json.loads(line) for line in output.err.splitlines()]
+    failure = next(e for e in events if e["event"] == "remote_transcript_error")
+    assert failure["key"] == "example-host/broken"
+    assert failure["error_type"] == error.__name__
+    assert "example-host/broken" not in s.state()
+
+
+@pytest.mark.parametrize("content", ['{', '[]', '{"example-host/session": {"size": "bad"}}'])
+def test_corrupt_pull_state_aborts_untouched(setup_pull, capsys, content):
+    s = setup_pull
+    directory = s.state_dir / "remote-pull"
+    directory.mkdir(parents=True)
+    path = directory / "state.json"
+    path.write_text(content)
+    before = {p: (p.read_bytes(), p.stat().st_mode) for p in directory.rglob('*') if p.is_file()}
+    assert remote.pull(["example-host"], all=True, runner=s.runner) == 1
+    assert {p: (p.read_bytes(), p.stat().st_mode) for p in before} == before
+    assert set(directory.iterdir()) == {path}
+    assert not s.calls and not s.records()
+    output = capsys.readouterr()
+    assert "state" in output.out.lower()
+    assert "remote_pull_state_error" in output.err
+
+
+def test_empty_directory_env_uses_defaults(setup_pull, monkeypatch):
+    s = setup_pull
+    monkeypatch.setenv("HOME", str(s.root))
+    monkeypatch.setenv("SESSION_DIARY_STATE_DIR", "")
+    monkeypatch.setenv("SESSION_DIARY_REMOTE_DIR", "")
+    assert state_paths.state_dir() == s.root / ".local/state/claude-session-diary"
+    assert remote.pull(["example-host"], seed=True, runner=s.runner) == 0
+    assert Path(s.calls[0][-1]) == s.root / ".local/share/claude-session-diary/remote/example-host"
+
+
+@pytest.mark.parametrize("hosts", [["example-host", "example-host-b"], ["example-host-b", "example-host"]])
+def test_guard_before_transfer_and_exit_precedence(setup_pull, hosts):
+    s = setup_pull
+    remote.pull(["example-host-b"], seed=True, runner=s.runner)
+    s.calls.clear()
+    def runner(argv, **kwargs):
+        s.calls.append(argv)
+        return SimpleNamespace(returncode=12, stderr="offline")
+    assert remote.pull(hosts, runner=runner) == 2
+    assert len(s.calls) == 1
+    assert s.calls[0][-2].startswith("example-host-b:")
+
+
+@pytest.mark.parametrize("cwd", [None, "", "/home/you/project"])
+def test_real_capture_pipeline(setup_pull, monkeypatch, cwd):
+    s = setup_pull
+    monkeypatch.setattr(remote, "CAPTURE_SCRIPT", Path(capture.__file__))
+    monkeypatch.setenv("HOME", str(s.root))
+    monkeypatch.setenv("SESSION_DIARY_LEDGER", "0")
+    monkeypatch.delenv(capture.RECURSION_GUARD, raising=False)
+    for name in ("SESSION_DIARY_HOST", "SESSION_DIARY_STRICT_EXIT", "SESSION_DIARY_METADATA"):
+        monkeypatch.delenv(name, raising=False)
+    binary_dir = s.root / "bin"
+    binary_dir.mkdir()
+    executable = binary_dir / "claude"
+    executable.write_text(f'#!{sys.executable}\n' + '''import os, pathlib, sys
+with (pathlib.Path.home() / "claude-calls").open("a") as out:
+    out.write("call\\n")
+sys.stdin.read()
+if os.environ.get("FAKE_CLAUDE_FAIL"):
+    sys.exit(1)
+print("Fixed the session digest.")
+''')
+    executable.chmod(0o700)
+    monkeypatch.setenv("PATH", str(binary_dir) + os.pathsep + os.environ["PATH"])
+    record = {"type": "user", "timestamp": "2026-12-08T21:40:05.12Z",
+              "message": {"content": "Implement the feature"}}
+    if cwd is not None:
+        record["cwd"] = cwd
+    path = s.transcript(text=json.dumps(record) + '\n')
+    previous = os.umask(0o022)
+    try:
+        assert remote.pull(["example-host"], all=True, runner=s.runner) == 0
+    finally:
+        os.umask(previous)
+    checkpoint = s.state_dir / "session.json"
+    before = checkpoint.read_bytes()
+    assert json.loads(before)["offset"] == path.stat().st_size
+    local = __import__("datetime").datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")).astimezone()
+    diary_path = s.root / "diary" / f"{local:%Y-%m-%d}.md"
+    body = diary_path.read_text()
+    slug = "project" if cwd else "unknown"
+    assert f"## {local:%H:%M} — {slug} @example-host\n" in body
+    assert body.count('\n## ') == 1
+    for private in (diary_path, checkpoint, s.root / "capture.log"):
+        assert private.stat().st_mode & 0o777 == 0o600
+    assert remote.pull(["example-host"], runner=s.runner) == 0
+    assert (s.root / "claude-calls").read_text().splitlines() == ["call"]
+    monkeypatch.setenv("FAKE_CLAUDE_FAIL", "1")
+    s.transcript(text=path.read_text() + json.dumps({**record, "message": {"content": "More work"}}) + '\n')
+    assert remote.pull(["example-host"], runner=s.runner) == 1
+    assert checkpoint.read_bytes() == before
+    assert s.state()["example-host/session"]["size"] == json.loads(before)["offset"]
+    assert diary_path.read_text() == body
+    assert len((s.root / "claude-calls").read_text().splitlines()) == 2
 
 
 def test_no_hosts_no_work(setup_pull, monkeypatch, capsys):
@@ -215,9 +513,9 @@ def test_lock_another_process(setup_pull, capsys):
 def test_rsync_argv(setup_pull):
     s = setup_pull
     remote.pull(["example-host"], all=True, runner=s.runner)
-    assert s.calls == [["rsync", "-a", "--no-links", "--timeout=60", "-e",
+    assert s.calls == [["rsync", "-rt", "--no-links", "--chmod=Du=rwx,Dgo=,Fu=rw,Fgo=", "--timeout=60", "-e",
                         "ssh -o BatchMode=yes -o ConnectTimeout=10",
-                        "--include=/*/", "--include=/*/*.jsonl", "--exclude=*",
+                        "--include=/*/", "--include=/*/*.jsonl", "--exclude=*", "--",
                         "example-host:.claude/projects/", str(s.root / "mirror/example-host") + "/"]]
 
 
@@ -238,12 +536,19 @@ def test_log_open_failure_keeps_sessions_retryable(setup_pull, monkeypatch, caps
     s.transcript("first")
     s.transcript("second")
     monkeypatch.setenv("SESSION_DIARY_LOG", str(s.root / "missing" / "capture.log"))
-    assert remote.pull(["example-host"], all=True, runner=s.runner) == 1
-    assert all(v["failed"]["count"] == 1 for v in s.state().values())
+    for _ in range(4):
+        assert remote.pull(["example-host"], all=True, runner=s.runner) == 1
+        assert not s.state()
     assert not s.records()
-    events = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
-    assert len([e for e in events if e["event"] == "remote_capture_failed"]) == 2
-    assert events[-1]["event"] == "remote_pull_done"
+    assert not list(s.state_dir.glob("*.json"))
+    output = capsys.readouterr()
+    assert "Cannot open capture log" in output.out
+    events = [json.loads(line) for line in output.err.splitlines()]
+    assert len([e for e in events if e["event"] == "remote_log_open_failed"]) == 4
+    assert not any(e["event"] == "remote_capture_failed" for e in events)
+    (s.root / "missing").mkdir()
+    assert remote.pull(["example-host"], all=True, runner=s.runner) == 0
+    assert len(s.records()) == 2
 
 
 def test_oldest_first_direct_files_only(setup_pull):
@@ -321,7 +626,7 @@ def test_rsync_failure_reports_and_does_not_checkpoint(setup_pull, capsys, seed)
     def fail(argv, **kwargs):
         s.runner(argv, **kwargs)  # Leave a stale mirror behind.
         return SimpleNamespace(returncode=12, stderr="first\nconnection lost\n")
-    assert remote.pull(["example-host"], seed=seed, runner=fail) == 1
+    assert remote.pull(["example-host"], seed=seed, all=True, runner=fail) == 1
     assert not s.state()
     assert not s.records()
     assert "example-host: pull failed (rsync exit 12): connection lost" in capsys.readouterr().out
@@ -362,13 +667,13 @@ def test_partial_transfer_fails_a_seed(setup_pull, code):
     assert s.state() == {}
 
 
-def test_digest_failure_exit_3_is_never_given_up(setup_pull, monkeypatch):
+def test_digest_failure_exit_3_retries_within_48h(setup_pull, monkeypatch):
     s = setup_pull
     s.transcript()
     monkeypatch.setenv("CAPTURE_EXIT", "3")
     for _ in range(5):
         assert remote.pull(["example-host"], all=True, runner=s.runner) == 1
-    assert "example-host/session" not in s.state()
+    assert s.state()["example-host/session"]["size"] == 0
     assert len(s.records()) == 5
     monkeypatch.setenv("CAPTURE_EXIT", "0")
     assert remote.pull(["example-host"], all=True, runner=s.runner) == 0
@@ -499,8 +804,8 @@ def test_legacy_integer_state_migrates(setup_pull, legacy_location):
 
 def test_headless_sessions_are_marked_done_without_capture(setup_pull):
     s = setup_pull
-    s.transcript(sid="briefing", text='{"cwd":"/example","entrypoint":"sdk-cli","timestamp":"2026-12-09T08:00:00Z"}\n')
-    s.transcript(sid="interactive", text='{"cwd":"/example","entrypoint":"cli","timestamp":"2026-12-09T08:00:00Z"}\n')
+    s.transcript(sid="briefing", text='{"type":"user","cwd":"/example","entrypoint":"sdk-cli","timestamp":"2026-12-09T08:00:00Z"}\n')
+    s.transcript(sid="interactive", text='{"type":"user","cwd":"/example","entrypoint":"cli","timestamp":"2026-12-09T08:00:00Z"}\n')
     assert remote.pull(["example-host"], all=True, runner=s.runner) == 0
     assert [r["event"]["session_id"] for r in s.records()] == ["interactive"]
     assert s.state()["example-host/briefing"]["size"] > 0
@@ -510,7 +815,7 @@ def test_headless_sessions_are_marked_done_without_capture(setup_pull):
 
 def test_headless_session_resumed_interactively_is_captured(setup_pull):
     s = setup_pull
-    s.transcript(sid="resumed", text='{"cwd":"/example","entrypoint":"sdk-cli","timestamp":"2026-12-09T08:00:00Z"}\n'
-                                      '{"entrypoint":"cli","timestamp":"2026-12-09T09:00:00Z"}\n')
+    s.transcript(sid="resumed", text='{"type":"user","cwd":"/example","entrypoint":"sdk-cli","timestamp":"2026-12-09T08:00:00Z"}\n'
+                 '{"type":"user","entrypoint":"cli","timestamp":"2026-12-09T09:00:00Z"}\n')
     assert remote.pull(["example-host"], all=True, runner=s.runner) == 0
     assert [r["event"]["session_id"] for r in s.records()] == ["resumed"]

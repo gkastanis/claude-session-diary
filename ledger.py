@@ -188,7 +188,8 @@ def upsert_session(conn, session):
 
 
 def resolve_events(events):
-    return [(event, repo_key(event.get("cwd"))) for event in events]
+    return [(event, None if os.environ.get("SESSION_DIARY_HOST") else repo_key(event.get("cwd")))
+            for event in events]
 
 
 def add_events(conn, session_id, events, *, resolved=None):
@@ -222,7 +223,7 @@ def add_events(conn, session_id, events, *, resolved=None):
 def ingest(conn, extracted, transcript_path, archive_path=None):
     session = dict(extracted["session"])
     session["session_id"] = Path(transcript_path).name.removesuffix(".gz").removesuffix(".jsonl")
-    identity = repo_key(session.get("cwd"))
+    identity = None if os.environ.get("SESSION_DIARY_HOST") else repo_key(session.get("cwd"))
     if identity:
         session.update({key: identity[key] for key in ("repo_key", "repo_name")})
     session.update(transcript_path=str(transcript_path),

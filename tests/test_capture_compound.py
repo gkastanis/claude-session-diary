@@ -226,3 +226,62 @@ def test_strict_failed_digest_returns_three_without_advancing(monkeypatch, tmp_p
     monkeypatch.setattr(capture, "append_diary", lambda *a: pytest.fail("must defer diary"))
     assert capture.run() == 3
     assert capture._state_path(event["session_id"]).read_bytes() == before
+
+
+def test_strict_bookkeeping_growth_advances_without_digest(monkeypatch, tmp_path):
+    capture, transcript, event = _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("SESSION_DIARY_STRICT_EXIT", "1")
+    transcript.write_text(_user("first"))
+    _run(monkeypatch, capture, event, "First done.")
+    with transcript.open("a") as stream:
+        stream.write('{"type":"file-history-snapshot"}\n')
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(event)))
+    monkeypatch.setattr(capture, "digest", lambda *a: pytest.fail("no digest for bookkeeping"))
+    assert capture.run() == 0
+    assert capture.load_state(event["session_id"]) == {
+        "offset": transcript.stat().st_size, "entries": ["First done."]}
+
+
+def test_strict_transcript_read_failure_keeps_checkpoint(monkeypatch, tmp_path):
+    from pathlib import Path
+    capture, transcript, event = _setup(monkeypatch, tmp_path)
+    transcript.write_text(_user("first"))
+    _run(monkeypatch, capture, event, "First done.")
+    before = capture._state_path(event["session_id"]).read_bytes()
+    with transcript.open("a") as stream:
+        stream.write(_user("do not lose this stretch"))
+    assert capture.snapshot_end(str(transcript)) > json.loads(before)["offset"]
+    original = Path.open
+    def fail(path, *args, **kwargs):
+        if path == transcript:
+            raise PermissionError("cannot read transcript")
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", fail)
+    monkeypatch.setenv("SESSION_DIARY_STRICT_EXIT", "1")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(event)))
+    monkeypatch.setattr(capture, "digest", lambda *a: pytest.fail("must retry unread transcript"))
+    assert capture.run() == 3
+    assert capture._state_path(event["session_id"]).read_bytes() == before
+
+
+def test_strict_diary_write_failure_returns_three_without_advancing(monkeypatch, tmp_path):
+    capture, transcript, event = _setup(monkeypatch, tmp_path)
+    transcript.write_text(_user("first"))
+    _run(monkeypatch, capture, event, "First done.")
+    before = capture._state_path(event["session_id"]).read_bytes()
+    with transcript.open("a") as stream:
+        stream.write(_user("keep this stretch"))
+    monkeypatch.setenv("SESSION_DIARY_STRICT_EXIT", "1")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(event)))
+    monkeypatch.setattr(capture, "digest", lambda *a: "Keep me.")
+    monkeypatch.setattr(capture, "append_diary", lambda *a: False)
+    assert capture.run() == 3
+    assert capture._state_path(event["session_id"]).read_bytes() == before
+
+
+@pytest.mark.parametrize("cwd,expected", [("", "unknown"), ("/home/you/Project One", "project-one")])
+def test_remote_slug_never_runs_git(monkeypatch, cwd, expected):
+    import capture
+    monkeypatch.setenv("SESSION_DIARY_HOST", "example-host")
+    monkeypatch.setattr(capture.subprocess, "run", lambda *a, **k: pytest.fail("remote cwd ran git"))
+    assert capture.resolve_project_slug(cwd) == expected
