@@ -17,20 +17,20 @@ import ledger
 import radar
 
 
-def backfill(conn, projects, archives):
+def backfill(conn, projects, archives, *, host=None):
     # Match only direct children of each project, excluding subagent trees.
-    paths = {p.name.removesuffix(".jsonl.gz"): p
+    paths = {p.name.removesuffix(".jsonl.gz"): (p, False)
              for p in sorted(archives.glob("*/*.jsonl.gz")) if p.is_file()}
-    paths.update({p.stem: p for p in sorted(projects.glob("*/*.jsonl")) if p.is_file()})
+    paths.update({p.stem: (p, bool(host)) for p in sorted(projects.glob("*/*.jsonl")) if p.is_file()})
     errors = 0
-    for session_id, path in paths.items():
+    for session_id, (path, remote) in paths.items():
         try:
             extracted = extract(path)
             extracted["session"].setdefault("session_id", session_id)
             archived = path if path.suffix == ".gz" else archive(path, session_id)
             if archived is None:
                 errors += 1
-            ledger.ingest(conn, extracted, path, archived)
+            ledger.ingest(conn, extracted, path, archived, remote=remote)
         except Exception:
             errors += 1
     if not errors:
@@ -53,6 +53,21 @@ def recent_items(items, days):
     visible = [i for i in items if recent(i)]
     return visible, len(items) - len(visible)
 
+
+
+def selected_repo(conn, value, parser):
+    """Existing paths win; bare, nonexistent paths are ledger repo names."""
+    value = str(value)
+    if not Path(value).exists() and '/' not in value:
+        matches = conn.execute('SELECT repo_key, toplevel FROM repo WHERE repo_name=? ORDER BY toplevel',
+                               (value,)).fetchall()
+        if not matches:
+            parser.error('no known repo named ' + value)
+        if len(matches) > 1:
+            parser.error('several repos named ' + value + ': ' + ', '.join(r['toplevel'] for r in matches))
+        return matches[0]['repo_key']
+    identity = ledger.repo_key(value)
+    return identity['repo_key'] if identity else None
 
 
 def friction_command(conn, args, parser):
@@ -84,10 +99,9 @@ def friction_command(conn, args, parser):
         return 0
     key = None
     if args.repo is not None:
-        identity = ledger.repo_key(str(args.repo))
-        if identity is None:
+        key = selected_repo(conn, args.repo, parser)
+        if key is None:
             return 0
-        key = identity["repo_key"]
     items = ledger.friction(conn, days=None if args.all else args.days,
                             category=args.category, repo_key=key, noted=args.noted)
     if action == "export":
@@ -129,14 +143,15 @@ def main(argv=None):
     pull.add_argument("--idle-minutes", type=float, default=30)
     pull.add_argument("--dry-run", action="store_true")
     view = sub.add_parser("radar")
-    view.add_argument("--repo", type=Path)
+    view.add_argument("--repo")
+    view.add_argument("--json", action="store_true", help="print a stable JSON array")
     view.add_argument("--all", action="store_true", help="include older items")
     view.add_argument("--days", type=int, default=30)
     friction = sub.add_parser("friction")
-    friction.add_argument("--repo", type=Path)
+    friction.add_argument("--repo")
     friction.add_argument("--all", action="store_true", help="include older occurrences")
     friction.add_argument("--days", type=int, default=30)
-    friction.add_argument("--category", choices=("guard", "harness", "user_reject", "cli", "other"))
+    friction.add_argument("--category", choices=("guard", "classifier", "harness", "user_reject", "cli", "other"))
     friction.add_argument("--noted", action="store_true", help="only signatures with notes")
     actions = friction.add_subparsers(dest="friction_action")
     for action in ("show", "mute", "unmute"):
@@ -163,24 +178,28 @@ def main(argv=None):
     if args.command == "backfill":
         # The override is both an archive source and the destination for live files.
         os.environ["SESSION_DIARY_ARCHIVE_DIR"] = str(args.archive)
-        if args.host:
-            # Same rule as diary pull: a remote cwd must not resolve a local checkout.
-            os.environ["SESSION_DIARY_HOST"] = args.host
     try:
         with closing(ledger.open_ledger()) as conn:
             if args.command == "friction" and conn.execute("SELECT rebuild FROM friction_schema").fetchone()[0]:
                 print("Diary friction data needs rebuilding: run diary backfill.", file=sys.stderr)
             if args.command == "friction":
+                pending = conn.execute('SELECT unattached FROM friction_schema').fetchone()[0]
+                rebuilding = conn.execute('SELECT rebuild FROM friction_schema').fetchone()[0]
+                if pending and not rebuilding:
+                    print(f'Diary friction: {pending} annotations could not be reattached after backfill.', file=sys.stderr)
+                    with conn:
+                        conn.execute('UPDATE friction_schema SET unattached=0')
                 return friction_command(conn, args, parser)
             if args.command == "backfill":
-                print(json.dumps(backfill(conn, args.projects, args.archive), sort_keys=True))
+                print(json.dumps(backfill(conn, args.projects, args.archive, host=args.host), sort_keys=True))
                 return 0
             key = None
             if args.command == "radar" and args.repo is not None:
-                identity = ledger.repo_key(str(args.repo))
-                if identity is None:
+                key = selected_repo(conn, args.repo, parser)
+                if key is None:
+                    if args.json:
+                        print('[]')
                     return 0
-                key = identity["repo_key"]
             items = (radar.loose_ends(conn) if args.command == "dismiss"
                      else radar.refresh_cache(conn, [key] if key else None))
             if args.command == "dismiss":
@@ -200,10 +219,14 @@ def main(argv=None):
                                repo_key=item["repo_key"], kind=item["kind"], ref=item["branch"])
             else:
                 visible, hidden = recent_items(items, args.days) if not args.all else (items, 0)
-                for line in radar.format_lines(visible):
-                    print(line)
+                if args.json:
+                    print(json.dumps(radar.json_items(visible), ensure_ascii=False))
+                else:
+                    for line in radar.format_lines(visible):
+                        print(line)
                 if hidden:
-                    print(f"{hidden} more older than {args.days} days (diary radar --all)")
+                    print(f"{hidden} more older than {args.days} days (diary radar --all)",
+                          file=sys.stderr if args.json else sys.stdout)
     except BrokenPipeError:
         raise
     except (OSError, sqlite3.Error) as exc:

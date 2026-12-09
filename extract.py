@@ -56,7 +56,7 @@ def _strip_heredocs(command):
     return "".join(output)
 
 
-def _operator_tokens(command):
+def _operator_tokens(command, *, shell_syntax=False):
     # Mark only unquoted shell operators before shlex removes quote provenance.
     prefix = "__diary_operator_"
     while prefix in command:
@@ -106,9 +106,9 @@ def _operator_tokens(command):
                 quote = None
             elif quote is None:
                 quote = char
-        if quote is None and char in ";&|\n":
+        if quote is None and (char in ";&|\n" or (shell_syntax and char in "()")):
             operator = char
-            if char in "&|" and command[i:i + 2] == char * 2:
+            if (char in "&|" or (shell_syntax and char == ";")) and command[i:i + 2] == char * 2:
                 operator *= 2
                 i += 1
             marker = prefix + str(len(operators))
@@ -124,13 +124,13 @@ def _operator_tokens(command):
         yield token, operators.get(token)
 
 
-def _commands(command, cwd):
+def _commands(command, cwd, *, include_piped=False, unwrap_env=True):
     segments, words, piped = [], [], False
     try:
         previous = None
         for token, operator in _operator_tokens(_strip_heredocs(command)):
             if operator:
-                if words and not piped:
+                if words and (include_piped or not piped):
                     segments.append(words)
                 words = []
                 # A newline immediately after a pipe continues its RHS.
@@ -140,12 +140,12 @@ def _commands(command, cwd):
             else:
                 words.append(token)
                 previous = None
-        if words and not piped:
+        if words and (include_piped or not piped):
             segments.append(words)
     except ValueError:
         return
     for words in segments:
-        while words and (words[0] == "env" or re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", words[0])):
+        while unwrap_env and words and (words[0] == "env" or re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", words[0])):
             words = words[1:]
         if not words:
             continue
@@ -159,7 +159,7 @@ def _commands(command, cwd):
 
 def _normalized(words, cwd):
     tool, args = words[0], words[1:]
-    value_flags = (("-C", "-c", "--git-dir", "--work-tree", "--namespace")
+    value_flags = (("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env")
                    if tool == "git" else ("-R", "--repo", "--hostname"))
     while args and args[0].startswith("-"):
         option = args.pop(0)
@@ -309,7 +309,326 @@ def _is_error_line(line):
     return bool(_ERROR_WORD.search(line))
 
 
-def error_signature(error, tool):
+def _option_words(args, value_flags=()):
+    """Separate options from operands without treating option values as flags."""
+    options, operands = [], []
+    index = 0
+    while index < len(args):
+        word = args[index]
+        index += 1
+        if word == '--':
+            operands.extend(args[index:])
+            break
+        if not word.startswith('-') or word == '-':
+            operands.append(word)
+            continue
+        options.append(word)
+        if word in value_flags:
+            index += 1
+        elif not word.startswith('--') and len(word) > 2:
+            # A bundled short option taking a value consumes the remainder,
+            # or the next word if it ends the bundle (e.g. git commit -am).
+            for offset, char in enumerate(word[1:], 1):
+                if '-' + char in value_flags:
+                    if offset == len(word) - 1:
+                        index += 1
+                    break
+    return options, operands
+
+
+def _normalize_signature(text, limit=1000):
+    # Recognize quoted paths before shell redaction removes quote boundaries.
+    normalized = re.sub(r"([\"'])(?:/|~/).*?\1", "<path>", text)
+    normalized = redact_text(normalized, 10000)
+    normalized = re.sub(r"(?<![\w/])(?:~(?:/[^\s<>\"'\]\):]*)?|/(?!/)[^\s<>\"'\]\):]*)", "<path>", normalized)
+    normalized = re.sub(r"\b[0-9a-fA-F]{7,40}\b", "<sha>", normalized)
+    normalized = re.sub(r"\d+", "<n>", normalized)
+    return " ".join(normalized.split())[:limit]
+
+
+def _shell_substitutions(command):
+    """Separate executable substitutions from outer text, respecting quotes."""
+    def end(start, closing):
+        # Each substitution has its own quote and parenthesis state. A stack
+        # also handles incomplete transcripts without using Python recursion.
+        stack, i = [[closing, None, 0]], start
+        while i < len(command):
+            closing, quote, depth = stack[-1]
+            char = command[i]
+            if char == "\\" and quote != "'":
+                i += 2
+                continue
+            if quote is None and char == '#' and (i == 0 or command[i - 1] in ' \t\r\n;&|'):
+                newline = command.find('\n', i)
+                i = len(command) if newline < 0 else newline
+                continue
+            if quote != "'" and command.startswith('$(', i):
+                stack.append([')', None, 0])
+                i += 2
+                continue
+            if quote != "'" and char == '`' and closing != '`':
+                stack.append(['`', None, 0])
+                i += 1
+                continue
+            if quote is None and char == closing:
+                if depth == 0:
+                    stack.pop()
+                    if not stack:
+                        return i
+                    i += 1
+                    continue
+                depth -= 1
+            elif quote is None and char == '(' and closing == ')':
+                depth += 1
+            if char in ("'", '"'):
+                if quote == char:
+                    quote = None
+                elif quote is None:
+                    quote = char
+            stack[-1] = [closing, quote, depth]
+            i += 1
+        return len(command)
+
+    outer, nested, quote, i = [], [], None, 0
+    while i < len(command):
+        char = command[i]
+        if char == "\\" and quote != "'":
+            outer.append(command[i:i + 2])
+            i += 2
+            continue
+        if quote is None and char == '#' and (i == 0 or command[i - 1] in ' \t\r\n;&|'):
+            newline = command.find('\n', i)
+            stop = len(command) if newline < 0 else newline
+            outer.append(command[i:stop])
+            i = stop
+            continue
+        if quote != "'" and (command.startswith('$(', i) or char == '`'):
+            start = i + (2 if char == '$' else 1)
+            stop = end(start, ')' if char == '$' else '`')
+            nested.append(command[start:stop])
+            outer.append(' ')
+            i = stop + 1
+            continue
+        if char in ("'", '"'):
+            if quote == char:
+                quote = None
+            elif quote is None:
+                quote = char
+        outer.append(char)
+        i += 1
+    return ''.join(outer), nested
+
+
+_WRAPPER_VALUES = {
+    'sudo': ('-u', '-g', '-h', '-p', '-C', '-T', '-R', '-D', '-r', '-t',
+             '--user', '--group', '--host', '--prompt', '--chdir', '--chroot'),
+    'timeout': ('-s', '--signal', '-k', '--kill-after'),
+    'nohup': (), 'command': (), 'exec': ('-a',),
+    'time': ('-f', '--format', '-o', '--output'),
+    'nice': ('-n', '--adjustment'),
+    'env': ('-u', '--unset', '-C', '--chdir'),
+    'xargs': ('-a', '--arg-file', '-d', '--delimiter', '-E', '-I', '-L', '-n',
+              '-P', '-s', '--max-lines', '--max-args', '--max-procs', '--max-chars'),
+}
+_PROGRAM_VALUES = {
+    'ssh': ('-B', '-b', '-c', '-D', '-E', '-e', '-F', '-I', '-i', '-J',
+            '-L', '-l', '-m', '-O', '-o', '-P', '-p', '-Q', '-R', '-S', '-W', '-w'),
+    'scp': ('-c', '-D', '-F', '-i', '-J', '-l', '-o', '-p', '-P', '-S', '-X'),
+    'rsync': ('-e', '--rsh', '-f', '--filter', '--exclude', '--include',
+              '--exclude-from', '--include-from', '--files-from', '--log-file',
+              '--rsync-path', '--password-file', '--out-format'),
+    'curl': ('-A', '-H', '-d', '-o', '-X', '-u', '--user-agent', '--header',
+             '--data', '--output', '--request', '--user'),
+    'git': ('-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env'),
+}
+_PROGRAM_FLAGS = {
+    'ssh': ('-4', '-6', '-A', '-a', '-C', '-f', '-G', '-g', '-K', '-k', '-M',
+            '-N', '-n', '-q', '-s', '-T', '-t', '-V', '-v', '-X', '-x', '-Y', '-y'),
+    'scp': ('-3', '-4', '-6', '-B', '-C', '-O', '-q', '-R', '-r', '-T', '-v'),
+    'rsync': ('-a', '-r', '-v', '-z', '-t', '-p', '-g', '-o', '-l', '-D', '-n',
+              '-h', '-q', '--delete', '--dry-run', '--archive', '--verbose'),
+    'curl': ('-f', '-s', '-S', '-L', '-I', '-i', '-k', '-v', '-V', '--fail',
+             '--silent', '--show-error', '--location', '--head', '--insecure'),
+    'git': ('--no-pager', '--paginate', '--bare', '--no-replace-objects',
+            '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs',
+            '--icase-pathspecs', '--no-optional-locks'),
+}
+
+
+def _first_operand(program, args):
+    values, flags = _PROGRAM_VALUES.get(program, ()), _PROGRAM_FLAGS.get(program, ())
+    index = 0
+    while index < len(args):
+        word = args[index]
+        index += 1
+        if word == '--':
+            return args[index] if index < len(args) else ''
+        if not word.startswith('-') or word == '-':
+            return word
+        if word in values:
+            index += 1
+        elif any(word.startswith(flag + '=') if flag.startswith('--')
+                 else word.startswith(flag) and len(word) > len(flag) for flag in values):
+            continue
+        elif word in flags or (not word.startswith('--') and all('-' + char in flags for char in word[1:])):
+            continue
+        else:
+            return ''  # Unknown option arity: do not label its possible value.
+    return ''
+
+
+def _unwrap_classifier(words):
+    while words:
+        program = Path(words[0]).name
+        if program == 'function':
+            words = words[2:]  # function name; the body follows
+            continue
+        if (re.match(r'^[A-Za-z_][A-Za-z_0-9]*=', words[0])
+                or program in ('if', 'then', 'elif', 'else', 'while', 'until', 'do',
+                               '!', '{', '}')):
+            words = words[1:]
+            continue
+        if program in ('for', 'select', 'case', 'done', 'fi', 'esac', 'in'):
+            return []
+        if program not in _WRAPPER_VALUES:
+            return [program, *words[1:]]
+        values, index = _WRAPPER_VALUES[program], 1
+        while index < len(words) and words[index].startswith('-'):
+            option = words[index]
+            index += 1
+            if option == '--':
+                break
+            if option in values:
+                index += 1
+            elif not option.startswith('--') and len(option) > 2:
+                for offset, char in enumerate(option[1:], 1):
+                    if '-' + char in values:
+                        if offset == len(option) - 1:
+                            index += 1
+                        break
+        if program == 'timeout':
+            index += 1  # duration, after timeout's options
+        words = words[index:]
+    return []
+
+
+def _classifier_segments(command):
+    """Keep case patterns and function headers separate from executable words."""
+    words, cases = [], []
+    try:
+        tokens = list(_operator_tokens(command, shell_syntax=True))
+    except ValueError:
+        return
+    for index, (token, operator) in enumerate(tokens):
+        if operator:
+            if operator == ')' and cases and cases[-1] == 'pattern':
+                cases[-1] = 'body'
+                continue
+            if cases and cases[-1] in ('selector', 'pattern'):
+                continue
+            if (operator == '(' and index + 1 < len(tokens)
+                    and tokens[index + 1][1] == ')' and words
+                    and re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', words[-1])):
+                words.pop()  # name() declares a function; the body follows.
+            if words:
+                yield words
+                words = []
+            if operator == ';;' and cases:
+                cases[-1] = 'pattern'
+            continue
+        if token == 'esac' and cases and not words:
+            cases.pop()
+        elif cases and cases[-1] == 'selector':
+            if token == 'in':
+                cases[-1] = 'pattern'
+        elif cases and cases[-1] == 'pattern':
+            continue
+        elif token == 'case' and not words:
+            cases.append('selector')
+        else:
+            words.append(token)
+    if words:
+        yield words
+
+
+def _classifier_commands(command, depth=0):
+    if depth > 20:
+        return
+    outer, nested = _shell_substitutions(_strip_heredocs(command))
+    for words in _classifier_segments(outer):
+        words = _unwrap_classifier(words)
+        if not words or words[0] == 'cd':
+            continue
+        if words[0] in ('bash', 'sh', 'zsh'):
+            for index, option in enumerate(words[1:], 1):
+                if option.startswith('-') and not option.startswith('--') and 'c' in option:
+                    if index + 1 < len(words):
+                        yield from _classifier_commands(words[index + 1], depth + 1)
+                    break
+            else:
+                yield words
+        else:
+            yield words
+    for inner in nested:
+        yield from _classifier_commands(inner, depth + 1)
+
+
+def _classifier_action(tool, tool_input):
+    try:
+        return _classifier_action_label(tool, tool_input)
+    except Exception:
+        # Label extraction must never discard the rest of a transcript.
+        return 'Bash'
+
+
+def _classifier_action_label(tool, tool_input):
+    if tool != 'Bash':
+        return _normalize_signature(_string(tool), 60)
+    command = tool_input.get('command') if isinstance(tool_input, dict) else tool_input
+    actions = []
+    for words in _classifier_commands(_string(command)):
+        if words[0] == 'git':
+            words = _normalized(words, '')[0] if _first_operand('git', words[1:]) else ['git']
+        program, args = words[0], words[1:]
+        first = _first_operand(program, args)
+        rank, label = 8, (program + ' ' + (shlex.quote(first) if first else '')).rstrip()
+        if program == 'git':
+            subcommand = args[0] if args else ''
+            options, _ = _option_words(args[1:], (
+                '-m', '--message', '-F', '--file', '-C', '--reuse-message',
+                '-c', '--reedit-message', '-t', '--template', '--author',
+                '--date', '--cleanup', '--fixup', '--squash', '--pathspec-from-file'))
+            if subcommand == 'push':
+                rank, label = 0, 'git push'
+            elif (subcommand in ('rebase', 'filter-branch', 'filter-repo')
+                  or (subcommand == 'reset' and '--hard' in options)
+                  or (subcommand == 'commit' and any(
+                      option == '--amend' or option == '--author' or option.startswith('--author=')
+                      for option in options))):
+                rank, label = 1, 'git history rewrite'
+            elif subcommand == 'commit':
+                rank, label = 2, 'git commit'
+        elif program == 'crontab':
+            rank, label = 3, 'crontab'
+        elif program in ('ssh', 'scp', 'rsync'):
+            value_flags = _PROGRAM_VALUES[program]
+            options, operands = _option_words(args, value_flags)
+            remote = (bool(operands) and not any(opt in ('-V', '-G', '-Q') for opt in options)
+                      if program == 'ssh' else any(
+                          re.match(r'^(?:[^/@:]+@)?(?:\[[^]]+\]|[^/:]+):', arg)
+                          or arg.startswith(('rsync://', 'ssh://')) for arg in operands))
+            if remote:
+                rank, label = 4, 'remote shell'
+        elif program == 'rm':
+            rank, label = 5, 'rm'
+        elif program in ('chmod', 'chown'):
+            rank, label = 6, 'chmod/chown'
+        actions.append((rank, label))
+    # min with a rank key preserves the first simple command on ties.
+    return _normalize_signature(min(actions, key=lambda action: action[0])[1], 60) if actions else 'Bash'
+
+
+def error_signature(error, tool, tool_input=None):
     """Shared transcript/hook signature, or None for an uninformative exit."""
     text = _ANSI.sub("", _string(error)).strip()
     if not text:
@@ -317,14 +636,30 @@ def error_signature(error, tool):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     line = lines[0]
     cli = tool == "Bash" and re.match(r"Exit code \d+", line)
+    guarded = (("PreToolUse" in text and ("hook error" in text or "BLOCKED" in text))
+               or text.startswith("This session is isolated in the worktree"))
+    classified = not cli and text.startswith((
+        'Permission for this action was denied', 'Permission for this command was denied',
+        'The server-side auto mode classifier', 'built-in Claude Code safety check'))
     if cli:
         line = next((line for line in lines[1:] if _is_error_line(line)), None)
         if line is None:
             return None
-    if (("PreToolUse" in text and ("hook error" in text or "BLOCKED" in text))
-            or text.startswith("This session is isolated in the worktree")
-            or "auto mode classifier" in text or "built-in Claude Code safety check" in text):
+    if guarded:
         category = "guard"
+    elif classified:
+        reason = re.search(r'Reason: \[([^\]]+)\]', text)
+        if reason:
+            reason = redact_text(' '.join(reason[1].split()), limit=None)
+        elif 'built-in Claude Code safety check' in text:
+            reason = 'built-in safety check'
+        elif 'no verdict' in text:
+            reason = 'no verdict'
+        else:
+            reason = 'server-side'
+        normalized = f'classifier: {_classifier_action(tool, tool_input)} [{reason}]'
+        return dict(sig_id=hashlib.sha1(normalized.encode()).hexdigest()[:8],
+                    sig_text=normalized, category='classifier', detail=redact_text(line))
     elif text.startswith("<tool_use_error>"):
         category = "harness"
     elif "doesn't want to proceed with this tool use" in text or "tool use was rejected" in text:
@@ -334,13 +669,7 @@ def error_signature(error, tool):
     if re.fullmatch(r".*hook error:\s*\[[^\]]+\]:", line) and len(lines) > 1:
         line += " " + lines[1]
     detail = redact_text(line)
-    # Recognize quoted paths before shell redaction removes quote boundaries.
-    normalized = re.sub(r"([\"'])(?:/|~/).*?\1", "<path>", line)
-    normalized = redact_text(normalized, 10000)
-    normalized = re.sub(r"(?<![\w/])(?:~(?:/[^\s<>\"'\]\):]*)?|/(?!/)[^\s<>\"'\]\):]*)", "<path>", normalized)
-    normalized = re.sub(r"\b[0-9a-fA-F]{7,40}\b", "<sha>", normalized)
-    normalized = re.sub(r"\d+", "<n>", normalized)
-    normalized = " ".join(normalized.split())[:1000]
+    normalized = _normalize_signature(line)
     # Preserve existing signature IDs while retaining the full text for show.
     return dict(sig_id=hashlib.sha1(normalized.encode()).hexdigest()[:8],
                 sig_text=normalized, category=category, detail=detail)
@@ -375,7 +704,7 @@ def _error_events(calls, results, result_ts, result_order):
         if ok is not False:
             continue
         name = _string(block.get("name"))
-        signature = error_signature(result, name)
+        signature = error_signature(result, name, block.get('input'))
         if signature is None:
             continue
         command = _call_command(block)
