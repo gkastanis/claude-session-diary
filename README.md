@@ -2,6 +2,8 @@
 
 A SessionEnd and PreCompact hook for [Claude Code](https://claude.com/claude-code) that distills each session transcript into a one-paragraph diary entry and appends it to a daily markdown file at `~/diary/YYYY-MM-DD.md`.
 
+The same hook also keeps a local SQLite ledger of what each session did (git actions, edited files, failed tool calls). The `diary` command reads it: `diary radar` lists unfinished work (uncommitted, unpushed, unmerged) with the session that left it, and `diary friction` ranks errors that keep coming back. See [Ledger and radar](#ledger-and-radar-v2) and [Friction ledger](#friction-ledger-v2-slice-2).
+
 ```
 # 2026-05-13
 
@@ -43,6 +45,7 @@ On `SessionEnd` (and, if you add the optional hook, on `PreCompact`):
 3. Runs a Claude Haiku digest over it (a bare headless `claude -p` call: no settings, MCP servers, tools or slash commands).
 4. Asks for a 1-3 sentence narrative of what was actually worked on.
 5. Appends that narrative to today's diary file under a `## HH:MM — <project-slug>` section. Entries written at `PreCompact` get the slug `<project-slug> (before compact)`.
+6. Archives the transcript as a private gzip file and records the session's facts in the SQLite ledger, without a model call (see [Ledger and radar](#ledger-and-radar-v2)).
 
 One session can be digested several times: once per compaction, then at session end. Each digest reads only the part of the transcript written since the previous one, and gets the earlier entries of the session as context, so the entries build on each other instead of repeating. The byte offset and the last few entries are kept per session in `~/.local/state/claude-session-diary/<session-id>.json`.
 
@@ -140,8 +143,194 @@ Environment variables (all optional):
 | `SESSION_DIARY_MODEL` | `claude-haiku-5-5` | Model passed to `claude --model` for the digest. Use any model your CLI is configured for. |
 | `SESSION_DIARY_METADATA` | `1` | Set to `0` to suppress the metadata footer (duration / tokens / tools / model). |
 | `SESSION_DIARY_STATE_DIR` | `~/.local/state/claude-session-diary` | Where per-session digest state (byte offset, last entries) is kept. |
+| `SESSION_DIARY_ARCHIVE_DIR` | `~/.local/share/claude-session-diary/archive` | Private gzip transcript archive. |
+| `SESSION_DIARY_LEDGER_DB` | `$SESSION_DIARY_STATE_DIR/ledger.db` | Local SQLite evidence ledger. |
+| `SESSION_DIARY_LEDGER` | `1` | Set to `0` to turn archive, ledger, backfill and radar off. |
+| `SESSION_DIARY_RADAR_LIMIT` | `5` | Max radar lines added at SessionStart. |
 
 The diary directory itself is hardcoded to `~/diary/` — to change it, edit `diary.py`. (Kept hardcoded because most users want one diary across all projects; if there's demand for an env var, open an issue.)
+
+## Ledger and radar (v2)
+
+The capture hook also archives transcripts as private gzip files and records
+session facts, git actions and edited paths in a local SQLite ledger. This
+runs after the diary write, including sessions with an empty or skipped
+digest, and fails open. The new ledger and radar code makes no model calls.
+The existing narrative digest still uses Claude.
+
+Run the executable `./diary` wrapper from this checkout:
+
+```bash
+./diary radar                    # All known repos, last 30 days, with item ids
+./diary radar --all              # Include older items
+./diary radar --days 60          # Choose the session age window
+./diary radar --repo /path/to/repo
+./diary dismiss <id>             # Hide until its git fingerprint changes
+./diary backfill                 # Live transcripts and the archive
+./diary backfill --projects /path/to/projects --archive /path/to/archive
+```
+
+Backfill prefers a live transcript over its archived copy, archives live
+files, skips subagent directories, and prints JSON counts of sessions,
+events by kind, repos and errors. Counts describe the ledger totals, so
+rerunning over the same input gives the same counts. Backfill refreshes
+the radar cache for every known repo after ingestion.
+
+The live CLI checks repositories in parallel with eight workers and refreshes
+the cache for every repo checked. Items sort by last session timestamp
+(newest first), then kind, then branch. By default it shows items whose
+last session is within 30 days; `--days N` changes that window and `--all`
+includes older items. Both flags work with `--repo PATH`. A footer reports
+how many older items were hidden.
+
+Radar checks uncommitted changes in live worktrees containing a recorded
+session or event cwd, falling back to the main checkout. Items from other
+worktrees include their path. Ref checks use the common git directory, so
+removing a linked checkout does not hide the repository. Repositories under
+the OS temporary directory are skipped. Detached checkouts show
+`(detached)`; colliding repo names show paths (home shortened to `~`).
+
+Only branches with session branch or successful commit, push, branch-create
+or checkout evidence are checked for unpushed commits. The count is commits
+reachable from the local branch but from no remote ref, including branches
+without an upstream. Radar uses singular "1 commit not pushed". Status text
+is "uncommitted: 4 changed, 2 untracked", "uncommitted: 4 files", or
+"88 untracked files". Recorded branches not merged into the default branch and unpushed feature
+branches are suppressed when their upstream is gone, a successful MR merge is
+recorded for the branch, or `git cherry` finds no unique patches. The default is `origin/HEAD`, then `main`, then `master`.
+
+Recall appends the first five items in that order for the current repo.
+After ledger ingestion, the background capture hook recomputes loose ends
+for every repo touched. Only complete scans replace that repo's cache rows, atomically.
+Failed git calls, expired deadlines, and unavailable repositories preserve prior
+rows and freshness. Each refresh timestamps before scanning; the write transaction
+rejects results older than the stored per-repo check timestamp. Complete clean
+scans also update that timestamp, even when there are no cache rows.
+SessionStart reads cached items with no git subprocesses for them, then
+runs at most one live `git --no-optional-locks status --porcelain` for the
+current worktree, including when cwd is a subdirectory. Git metadata files
+provide the common directory, branch and HEAD without extra git calls.
+Matching dismissals are dropped. The header shows cache freshness once,
+for example `Loose ends in this repo (ledger, checked 2026-11-27 19:40):`.
+A missing per-repo check timestamp is shown as `checked unknown`. Unknown
+repositories return before live git status. Recorded cwd paths are resolved before
+matching worktrees. Dismissal looks up live radar items, then cached items, then a
+live check of the current worktree, including worktrees absent from the ledger. Its 300 ms guard
+covers local identity lookup, read-only SQLite access and the status call;
+a timed-out status retains cached items. Each background/live git call
+also has a two-second timeout. Whole recall process target: under about
+150 ms in typical repos; the cache avoids scanning other worktrees at startup.
+
+Shell extraction expands home and environment variables for both `cd` and
+`git -C`, and recognizes `env VAR=x git ...`. Stored command details redact
+embedded Authorization and PRIVATE-TOKEN headers, token options, and URL query
+tokens.
+
+Everything stays local. The archive contains full transcripts. The ledger
+stores matched subcommands, rejoined with `shlex.join` and truncated to 300
+characters, plus edited paths, parsed SHAs, branch refs and MR/PR URLs.
+Command details redact URL credentials and token/header values after
+`--token`, `-t`, `PRIVATE-TOKEN:`, and `Authorization:`. This is targeted
+redaction, not a general secret detector. Apart from the redacted error lines described below, tool result text is not stored.
+Files are private (0600); newly created archive directories are 0700.
+Existing archive directories retain their permissions. See the configuration
+table for storage overrides. `SESSION_DIARY_LEDGER=0` turns this layer off
+without disabling the existing diary digest.
+
+Repo identity is the resolved git common directory, independent of origin;
+origin URL is stored separately. Existing slice-1 origin-based keys migrate
+on ledger writes. Session IDs come from transcript filenames, even when
+records contain resumed/forked IDs. Git identity subprocesses finish before
+ingest opens its write transaction.
+
+Shell extraction removes heredoc bodies and unquoted redirections (operators
+and targets, including `2>&1`) before quote-aware tokenization,
+splits shell operators, and keeps only the left command of a pipeline.
+It handles leading environment assignments, git global options, shell
+`cd` home/variable expansion, gh/glab repo flags, and glab API MR creation
+and merge calls. `cd` without an argument or with `-` retains the previous
+known cwd. Tool calls and results must both be present in the extracted
+range; missing results produce no Bash events. Arbitrary shell execution,
+functions and command substitutions are not interpreted.
+Quiet commits (`git commit -q`) print no `[branch sha]`, so their parsed
+commit ref stays empty.
+
+Dismissals use branch HEAD, plus the porcelain status hash for uncommitted
+items, so editing an already modified file without changing its status may
+leave that item dismissed.
+
+## Friction ledger (v2 slice 2)
+
+The deterministic extractor records recurring failures from every tool. The
+ledger stores redacted error lines and failing/recovery commands, each limited
+to 200 characters, plus normalized signatures, categories, timestamps and
+session IDs. It makes no model calls. Redaction reuses the existing token,
+header and URL-credential rules; it is not a general secret detector.
+
+Categories are `guard` (hook, worktree isolation and safety denials), `harness`
+(tool protocol errors), `user_reject`, `cli` (Bash exit with a meaningful error
+line), and `other`. Generic non-zero exits without an error line are skipped.
+Signatures normalize ANSI escapes, paths, SHAs, numbers and whitespace.
+
+```bash
+./diary friction                         # Last 30 days, ranked by session count
+./diary friction --days 60 --category guard
+./diary friction --repo /path/to/repo
+./diary friction --all                    # Include older occurrences
+./diary friction --noted                  # Only signatures with user notes
+./diary friction show <sig>               # Full text and occurrences
+./diary friction note <sig> "Read the file before editing."
+./diary friction note <sig> --clear
+./diary friction export                   # JSON lines for scripting
+./diary friction mute <sig>               # Stop hints for this signature
+./diary friction unmute <sig>
+./diary backfill                          # Populate from existing transcripts
+```
+
+The table sorts by distinct session count, then newest occurrence. Noted
+signatures have a `*` marker. Each signature shows `note:` when present,
+otherwise `next similar success:` if recorded. Report text truncates at word
+boundaries; `show` prints the full normalized signature text. Existing signature
+IDs are preserved (the hash still uses the first 140 normalized characters).
+Re-ingestion updates stored text, preserving notes and mute settings. The
+additive migration does not reclassify old recoveries; fresh extraction uses
+the new rules. Legacy JSON inputs are hidden in reports.
+
+A Bash recovery is the next successful Bash result within the next five tool
+calls with the same first binary after shell wrapper handling and token Jaccard
+similarity >= 0.4. Tokens use `[\w./-]{3,}`; the threshold is the module constant
+`extract.RECOVERY_JACCARD_THRESHOLD`. A file-tool recovery is the next successful
+result of any tool targeting the identical nonempty `file_path` within five
+calls. Other failures have no recovery. Non-Bash commands store and display only
+`<Tool> <file_path>`, never JSON input. Calls and results must be inside the
+extracted byte range, and the success must return after the failure. Candidates
+are ordered by result arrival. These are similar successes, not verified fixes.
+
+Notes are user-written, nonblank text of at most 300 characters. The additive
+`signature.note TEXT` migration preserves existing rows. `--noted` filters the
+report; `export` emits JSON lines with exactly `sig_id`, `category`, `sessions`,
+`count`, `text`, and `note` (null if absent), using the same filters and ordering.
+Use `--all export` to include old occurrences when drafting notes.
+
+Optionally add the `PostToolUseFailure` block from `settings.json.example`,
+with matcher `*` and the absolute path to executable `hint.sh`. It reads the
+ledger without writing to it and adds `additionalContext` only for signatures
+with a note, seen in at least two other sessions, not categorized as
+`user_reject`, and not muted. Automatic recoveries never appear in hints.
+Each signature is hinted once per session. The exact text is
+`Diary (seen in N earlier sessions): <note>`. The 300-character limit applies
+to the note, with the prefix added in full. The hook has a 150 ms budget and
+fails open on missing, locked or unavailable ledgers, including ledgers that
+have not yet received the note migration through a normal ledger open.
+The Python entrypoint counts imports and reserves 20 ms for startup. Slow
+interpreter startup or shell logging can still exceed the wall-clock target.
+
+Private 0600 deduplication state lives in
+`$SESSION_DIARY_STATE_DIR/hints/<session_id>.json`; files older than seven days
+are pruned when a hint is eligible. Concurrent hooks use a nonblocking file
+lock. `SESSION_DIARY_HINTS=0` disables hints only; `SESSION_DIARY_LEDGER=0`
+disables the ledger layer and hints. Removing the optional hook also disables
+hint injection. Muting preserves the signature in reports.
 
 ## Metadata footer
 
@@ -207,17 +396,28 @@ cd ~/projects/claude-session-diary
 python3 -m pytest -q
 ```
 
-The tests cover the diary's file shape, fail-open semantics, and the `capture.main()` wire-up. They do not invoke the Claude CLI.
+The tests need only Python and git. They cover the diary's file shape, fail-open semantics and the `capture.main()` wire-up, transcript extraction and secret redaction, the ledger schema and migrations, radar checks against real temporary git repositories, friction signatures and recoveries, and the hint hook. They never call the Claude CLI or touch your real diary, state or archive directories. CI runs the suite on Python 3.10 and 3.12 for every push and pull request.
+
+To contribute, open an issue or a pull request against `main`. Keep the code stdlib only, keep every hook fail-open, and add a test with each change.
 
 ## Layout
 
 ```
-capture.sh        # SessionEnd/PreCompact hook entrypoint — fire-and-forget wrapper
-capture.py        # Digest pipeline: stdin → Haiku → narrative + metadata footer
+capture.sh        # SessionEnd/PreCompact hook entrypoint (fire-and-forget wrapper)
+capture.py        # Digest pipeline: transcript to Haiku narrative plus metadata footer, then ledger
 diary.py          # Append-only writer for ~/diary/YYYY-MM-DD.md
-metadata.py       # Transcript JSONL → token/duration/tool stats
+metadata.py       # Transcript JSONL to token, duration and tool stats
 recall.sh         # OPTIONAL SessionStart hook entrypoint
-recall.py         # Project-scoped diary parser → additionalContext
+recall.py         # Project-scoped diary entries and radar items as additionalContext
+archive.py        # Private gzip archive of transcripts
+extract.py        # Deterministic transcript extraction: git actions, edits, tool errors, redaction
+ledger.py         # SQLite ledger: schema, ingestion, friction queries, notes
+radar.py          # Loose-end checks (uncommitted, unpushed, not merged) and radar cache
+cli.py            # The diary command: radar, dismiss, backfill, friction
+diary             # Executable wrapper for cli.py
+hint.sh           # OPTIONAL PostToolUseFailure hook entrypoint
+hint.py           # Looks up a failing call's signature and returns the user's note
+docs/v2/          # Design notes for the ledger, radar and friction slices
 tests/            # pytest suite
 settings.json.example
 ```
