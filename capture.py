@@ -336,9 +336,10 @@ def record_ledger(transcript_path, session_id, offset, end, diary_written=False)
         from extract import extract
         from ledger import open_ledger, ingest
         from contextlib import closing
-        archived = archive(transcript_path, session_id)
+        archive_errors = []
+        archived = archive(transcript_path, session_id, archive_errors)
         if archived is None:
-            log("archive_failed", session_id=session_id)
+            log("archive_failed", session_id=session_id, error=(archive_errors or ["unknown"])[0])
         extracted = extract(transcript_path, offset, end)
         extracted["session"].setdefault("session_id", session_id)
         if diary_written:
