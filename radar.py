@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import hashlib
+import re
 import subprocess
 import tempfile
 import time
@@ -10,6 +11,9 @@ from pathlib import Path
 
 
 import ledger
+
+# Remote branches that are release lines, not work: 1.1.x, 11.x, main, master, ...
+RELEASE_LINE = re.compile(r"^(?:\d+(?:\.\d+)*\.x|\d+\.x-\d+\.x|main|master|develop|trunk)$")
 
 
 def _git(cwd, args, deadline):
@@ -118,7 +122,8 @@ def _scan_repo(known, state, budget_s=None):
                 add("uncommitted", branch, text, fingerprint, cwd)
 
             raw = refs(["for-each-ref",
-                        "--format=%(refname:short)\t%(upstream:short)\t%(upstream:track)", "refs/heads"])
+                        "--format=%(refname:short)\t%(upstream:short)\t%(upstream:track)"
+                        "\t%(upstream)\t%(committerdate:unix)\t%(worktreepath)", "refs/heads"])
             if raw is None:
                 continue
             branches = {}
@@ -126,43 +131,146 @@ def _scan_repo(known, state, budget_s=None):
             created = state["created"]
             mr_merged = state["mr_merged"]
             for line in raw.splitlines():
-                parts = line.split("\t")
-                branches[parts[0]] = parts[1:] if len(parts) == 3 else ["", ""]
+                # The worktree path comes last, so a tab inside it stays in that field.
+                parts = line.split("\t", 5)
+                parts += [""] * (6 - len(parts))
+                branches[parts[0]] = parts[1:]
             default = refs(["for-each-ref", "--format=%(symref)", "refs/remotes/origin/HEAD"])
             default = (default or "").removeprefix("refs/remotes/")
+            origin_head = default
             default = default or ("main" if "main" in branches else "master" if "master" in branches else "")
+            main_branch = next((name for name, info in branches.items() if info[4] == main), "")
+
+            def remote_upstream(name):
+                info = branches.get(name)
+                if info and info[1] != "[gone]" and info[2].startswith("refs/remotes/"):
+                    return info[2].removeprefix("refs/remotes/")
+                return ""
+
+            remote_copies = {}
+
+            def same_name_copies(name):
+                """Remote-tracking refs with the branch's own name (pushed copies)."""
+                if not remote_copies:
+                    listed = refs(["for-each-ref", "--format=%(refname:short)", "refs/remotes"])
+                    remote_copies[None] = listed is not None
+                    for ref in (listed or "").splitlines():
+                        remote_copies.setdefault(ref.partition("/")[2], []).append(ref)
+                if not remote_copies[None]:
+                    return None  # unknown: callers must not assume "never pushed"
+                return remote_copies.get(name, [])
+
+            def release_upstream(name):
+                upstream = remote_upstream(name)
+                return upstream if RELEASE_LINE.match(upstream.partition("/")[2]) else ""
+
+            # Without origin/HEAD the local main/master fallback may be stale, so the
+            # main checkout's upstream is also a base when it is a release line
+            # (origin/1.1.x), never when it is work (origin/v2).
+            release = "" if origin_head else release_upstream(main_branch)
+            bases = list(dict.fromkeys(filter(None, (default, release))))
+
+            def branch_bases(name):
+                # A branch's upstream is a base only when it is another release line
+                # (an issue branch tracking origin/1.1.x), never its own pushed copy.
+                upstream = release_upstream(name)
+                if upstream.partition("/")[2] == name:
+                    upstream = ""
+                return list(dict.fromkeys([*bases, *([upstream] if upstream else [])]))
+
             cherries = {}
 
             def has_new_patches(name):
-                if not default:
-                    return True
-                if name not in cherries:
-                    cherry = refs(["cherry", default, name])
-                    cherries[name] = cherry is not None and any(
-                        line.startswith("+") for line in cherry.splitlines())
-                return cherries[name]
+                for base in branch_bases(name):
+                    pair = (base, name)
+                    if pair not in cherries:
+                        cherry = refs(["cherry", base, name])
+                        cherries[pair] = cherry is not None and any(
+                            line.startswith("+") for line in cherry.splitlines())
+                    if not cherries[pair]:
+                        return False
+                return True
+
+            issue_commits = {}
+
+            def issue_merged(name):
+                """drupal.org squash: a later '#<nid> ...' commit on a base covering the branch."""
+                nid, separator, _ = name.partition("-")
+                if not (separator and len(nid) >= 6 and nid.isascii() and nid.isdecimal()):
+                    return False
+                # Sibling branches for one issue: a squash cannot say which one it covers.
+                if sum(1 for other in branches if other.partition("-")[0] == nid) > 1:
+                    return False
+                info = branches[name]
+                # Commits beyond the branch's own pushed copies cannot be in the squash,
+                # unless the files they touch already match a base (pushed elsewhere).
+                copies = same_name_copies(name)
+                # Unknown remotes, or a recorded push whose copy is gone (deleted on
+                # merge): later local commits cannot be told apart, keep the branch.
+                if copies is None or (not copies and name in state.get("pushed", ())):
+                    return False
+                beyond_files = None
+                if copies:
+                    beyond = refs(["log", "--format=", "--name-only", "refs/heads/" + name, "--not", *copies])
+                    if beyond is None:
+                        return False
+                    beyond_files = sorted(set(beyond.splitlines()) - {""})
+                if not info[3].isdigit():
+                    return False
+                pattern = r"^([a-z]+(\([^)]*\))?!?: )?(Issue )?#" + nid + r"([^0-9]|$)"
+                for base in branch_bases(name):
+                    pair = (base, nid)
+                    if pair not in issue_commits:
+                        found = refs(["log", "-E", "--grep=" + pattern, "--format=%H %ct", "-n", "1", base])
+                        sha, _, stamp = (found or "").partition(" ")
+                        issue_commits[pair] = (sha, int(stamp)) if stamp.isdigit() else None
+                    if issue_commits[pair] is None or issue_commits[pair][1] < int(info[3]):
+                        continue
+                    if beyond_files and refs(["diff", "--name-only", base, "refs/heads/" + name,
+                                              "--", *beyond_files]) != "":
+                        continue
+                    # The squash must touch every file the branch changed.
+                    changed = refs(["diff", "--name-only", f"{base}...refs/heads/{name}"])
+                    squashed = refs(["show", "--name-only", "--format=", issue_commits[pair][0]])
+                    if changed is not None and squashed is not None and changed.strip() and \
+                            set(changed.splitlines()) <= set(squashed.splitlines()):
+                        return True
+                return False
 
             for name in sorted(touched & branches.keys()):
                 if name in mr_merged or branches[name][1] == "[gone]":
                     continue
                 count = refs(["rev-list", "--count", "refs/heads/" + name, "--not", "--remotes"])
                 if (count is not None and count.isdigit() and int(count)
-                        and (name == default.removeprefix("origin/") or has_new_patches(name))):
+                        and (name == default.removeprefix("origin/") or has_new_patches(name))
+                        and not issue_merged(name)):
                     sha = refs(["rev-parse", "refs/heads/" + name])
                     noun = "commit" if int(count) == 1 else "commits"
                     add("unpushed", name, f"{count} {noun} not pushed", sha)
-            if not default or expired():
+            if expired():
                 continue
-            merged = refs(["branch", "--format=%(refname:short)", "--merged", default])
-            if merged is None:
-                continue
-            merged = set(merged.splitlines())
+            merged = {}
+
+            def is_merged(name, candidates):
+                for base in candidates:
+                    if base not in merged:
+                        result = refs(["branch", "--format=%(refname:short)", "--merged", base])
+                        merged[base] = set(result.splitlines()) if result is not None else set()
+                    if name in merged[base]:
+                        return True
+                return False
+
             default_name = default.removeprefix("origin/")
             for name in sorted(created & branches.keys()):
-                if (name == default_name or name in merged or name in mr_merged
+                candidates = branch_bases(name)
+                if (not candidates or name == default_name or name in mr_merged
+                        # The main checkout on the release line itself (1.1.x), or on a
+                        # fork line never pushed under its own name (pb-main tracking pb/main).
+                        or (release and name == main_branch
+                            and (name == release.partition("/")[2] or same_name_copies(name) == []))
                         or branches[name][1] == "[gone]"):
                     continue
-                if not has_new_patches(name):
+                if is_merged(name, candidates) or not has_new_patches(name) or issue_merged(name):
                     continue
                 sha = refs(["rev-parse", "refs/heads/" + name])
                 add("not_merged", name, f"branch {name} not merged", sha)
@@ -232,7 +340,8 @@ def loose_ends(conn, repo=None, budget_s=None, *, with_completeness=False, repo_
                     {e["ref"] for e in events if e["ok"] and e["kind"] in
                      ("push", "branch_create", "checkout")},
             created={e["branch"] for e in events if e["ok"] and e["kind"] == "branch_create"},
-            mr_merged={e["branch"] for e in events if e["ok"] and e["kind"] == "mr_merge"}))
+            mr_merged={e["branch"] for e in events if e["ok"] and e["kind"] == "mr_merge"},
+            pushed={e["ref"] for e in events if e["ok"] and e["kind"] == "push"}))
     deadline = time.monotonic() + max(0, budget_s) if budget_s is not None else None
     def scan(pair):
         remaining = max(0, deadline - time.monotonic()) if deadline is not None else None

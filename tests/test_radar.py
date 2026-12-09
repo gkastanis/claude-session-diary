@@ -566,3 +566,253 @@ def test_unavailable_repo_preserves_cache(tmp_path):
         repo.rename(tmp_path / "moved")
         radar.refresh_cache(conn)
         assert radar.cached_items(conn, key) == before
+
+
+def setup_release_repo(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+    repo = setup_repo(tmp_path)
+    git(repo, "remote", "set-head", "origin", "--delete")
+    git(repo, "switch", "-c", "1.1.x")
+    commit(repo, "release work beyond stale main")
+    git(repo, "push", "-u", "origin", "1.1.x")
+    return repo
+
+
+def release_scan(repo, branch):
+    with closing(ledger.open_ledger()) as conn:
+        ledger.ingest(conn, evidence(repo, branch, "branch_create"), "issue.jsonl")
+        items, complete = radar.loose_ends(conn, with_completeness=True)
+        assert complete
+        return {i["kind"] for i in items if i["branch"] == branch}
+
+
+@pytest.mark.parametrize("upstream", [False, True])
+@pytest.mark.parametrize("keep_main", [False, True])
+def test_release_base_cherry_pick_suppresses_integrated_branch(tmp_path, monkeypatch, upstream, keep_main):
+    repo = setup_release_repo(tmp_path, monkeypatch)
+    branch = "3594932-content-review-alpha4-context"
+    git(repo, "switch", "-c", branch)
+    if upstream:
+        git(repo, "branch", "--set-upstream-to=origin/1.1.x")
+    commit(repo, "issue change")
+    git(repo, "switch", "1.1.x")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2020-01-02T00:00:00Z")
+    git(repo, "cherry-pick", branch)
+    git(repo, "push", "origin", "1.1.x")
+    if not keep_main:
+        git(repo, "branch", "-D", "main")
+    assert git(repo, "cherry", "origin/1.1.x", branch).startswith("-")
+    assert release_scan(repo, branch) == set()
+
+
+@pytest.mark.parametrize("upstream", [False, True])
+@pytest.mark.parametrize("equal_timestamp", [False, True])
+def test_release_base_issue_squash_suppresses_integrated_branch(tmp_path, monkeypatch, upstream, equal_timestamp):
+    repo = setup_release_repo(tmp_path, monkeypatch)
+    branch = "3594944-page-set-versions"
+    git(repo, "switch", "-c", branch)
+    if upstream:
+        git(repo, "branch", "--set-upstream-to=origin/1.1.x")
+    commit(repo, "first issue change")
+    commit(repo, "second issue change")
+    git(repo, "switch", "1.1.x")
+    if not equal_timestamp:
+        monkeypatch.setenv("GIT_COMMITTER_DATE", "2020-01-02T00:00:00Z")
+    git(repo, "merge", "--squash", branch)
+    git(repo, "commit", "-m", "fix: #3594944 Page set versions")
+    git(repo, "push", "origin", "1.1.x")
+    assert all(line.startswith("+") for line in git(repo, "cherry", "origin/1.1.x", branch).splitlines())
+    assert release_scan(repo, branch) == set()
+
+
+def test_release_base_issue_work_after_squash_still_reported(tmp_path, monkeypatch):
+    repo = setup_release_repo(tmp_path, monkeypatch)
+    branch = "3594944-page-set-versions"
+    git(repo, "switch", "-c", branch)
+    commit(repo, "first issue change")
+    commit(repo, "second issue change")
+    git(repo, "switch", "1.1.x")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2020-01-02T00:00:00Z")
+    git(repo, "merge", "--squash", branch)
+    git(repo, "commit", "-m", "fix: #3594944 Page set versions")
+    git(repo, "push", "origin", "1.1.x")
+    git(repo, "switch", branch)
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2020-01-03T00:00:00Z")
+    commit(repo, "new issue work after merge")
+    git(repo, "switch", "1.1.x")
+    assert release_scan(repo, branch) == {"unpushed", "not_merged"}
+
+
+def test_release_base_non_issue_unmerged_work_still_reported(tmp_path, monkeypatch):
+    repo = setup_release_repo(tmp_path, monkeypatch)
+    branch = "feature-work"
+    git(repo, "switch", "-c", branch)
+    commit(repo, "unmerged feature work")
+    git(repo, "switch", "1.1.x")
+    assert release_scan(repo, branch) == {"unpushed", "not_merged"}
+
+
+@pytest.mark.parametrize("integration", ["ancestor", "cherry", "squash"])
+def test_branch_own_remote_base_suppresses_integrated_branch(tmp_path, monkeypatch, integration):
+    repo = setup_release_repo(tmp_path, monkeypatch)
+    branch = "3594944-page-set-versions"
+    git(repo, "switch", "-c", branch)
+    git(repo, "branch", "--set-upstream-to=origin/1.1.x")
+    commit(repo, "first issue change")
+    if integration == "squash":
+        commit(repo, "second issue change")
+    git(repo, "switch", "1.1.x")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2020-01-02T00:00:00Z")
+    if integration == "ancestor":
+        git(repo, "merge", "--ff-only", branch)
+    elif integration == "cherry":
+        git(repo, "cherry-pick", branch)
+    else:
+        git(repo, "merge", "--squash", branch)
+        git(repo, "commit", "-m", "fix: #3594944 Page set versions")
+    git(repo, "push", "origin", "1.1.x")
+    # The main checkout's upstream is origin/main; only the issue branch supplies the release base.
+    git(repo, "switch", "main")
+    with closing(ledger.open_ledger()) as conn:
+        ledger.ingest(conn, evidence(repo, branch, "branch_create"), "issue.jsonl")
+        items, complete = radar.loose_ends(conn, with_completeness=True)
+        assert complete
+        assert not any(i["branch"] == branch for i in items)
+
+
+def test_pushed_branch_is_not_merged_into_its_own_upstream(tmp_path, monkeypatch):
+    # Pushing a branch to origin/<same name> does not merge it into the release base.
+    repo = setup_release_repo(tmp_path, monkeypatch)
+    branch = "feature-pushed"
+    git(repo, "switch", "-c", branch)
+    commit(repo, "feature work")
+    git(repo, "push", "-u", "origin", branch)
+    git(repo, "switch", "1.1.x")
+    assert release_scan(repo, branch) == {"not_merged"}
+
+
+@pytest.mark.parametrize("origin_head", [True, False])
+def test_feature_branch_checkout_still_reported(tmp_path, origin_head):
+    # The main checkout sits on a pushed feature branch created in a session:
+    # it is work, not the release line, with or without origin/HEAD.
+    repo = setup_repo(tmp_path)
+    if not origin_head:
+        git(repo, "remote", "set-head", "origin", "--delete")
+    git(repo, "switch", "-c", "v2")
+    commit(repo, "v2 work")
+    git(repo, "push", "-u", "origin", "v2")
+    with closing(ledger.open_ledger()) as conn:
+        ledger.ingest(conn, evidence(repo, "v2", "branch_create"), "v2.jsonl")
+        items, complete = radar.loose_ends(conn, with_completeness=True)
+    assert complete
+    assert {i["kind"] for i in items if i["branch"] == "v2"} == {"not_merged"}
+
+
+
+def kinds_after_scan(repo, branches):
+    with closing(ledger.open_ledger()) as conn:
+        for branch in branches:
+            ledger.ingest(conn, evidence(repo, branch, "branch_create"), branch + ".jsonl")
+        items, complete = radar.loose_ends(conn, with_completeness=True)
+    assert complete
+    return {b: {i["kind"] for i in items if i["branch"] == b} for b in branches}
+
+
+def squash_on_main(repo, message):
+    git(repo, "switch", "main")
+    (repo / "tracked").write_text(message)
+    git(repo, "add", "tracked")
+    git(repo, "commit", "-m", message)
+    git(repo, "push", "origin", "main")
+
+
+def test_issue_squash_does_not_hide_sibling_branch(tmp_path):
+    repo = setup_repo(tmp_path)
+    for branch in ("3588982-part-a", "3588982-part-b"):
+        git(repo, "switch", "-c", branch, "main")
+        commit(repo, branch)
+    squash_on_main(repo, "feat: #3588982 part a")
+    assert kinds_after_scan(repo, ["3588982-part-b"])["3588982-part-b"] == {"unpushed", "not_merged"}
+
+
+def test_issue_squash_does_not_hide_commits_beyond_pushed_copy(tmp_path):
+    repo = setup_repo(tmp_path)
+    git(repo, "switch", "-c", "3600002-fix")
+    commit(repo, "pushed fix")
+    git(repo, "push", "-u", "origin", "3600002-fix")
+    commit(repo, "local follow-up")
+    squash_on_main(repo, "fix: #3600002 Fix")
+    assert kinds_after_scan(repo, ["3600002-fix"])["3600002-fix"] == {"unpushed", "not_merged"}
+
+
+def test_issue_mention_in_commit_body_is_not_a_squash(tmp_path):
+    repo = setup_repo(tmp_path)
+    git(repo, "switch", "-c", "3600005-thing")
+    commit(repo, "thing")
+    git(repo, "switch", "main")
+    (repo / "other").write_text("other")
+    git(repo, "add", "other")
+    git(repo, "commit", "-m", "task: #3600099 Other", "-m", "Follow-up to #3600005.")
+    git(repo, "push", "origin", "main")
+    assert kinds_after_scan(repo, ["3600005-thing"])["3600005-thing"] == {"unpushed", "not_merged"}
+
+
+def test_pushed_copy_under_other_name_is_not_a_base(tmp_path):
+    repo = setup_repo(tmp_path)
+    git(repo, "switch", "-c", "local-work")
+    commit(repo, "local work")
+    git(repo, "push", "-u", "origin", "local-work:3600001-remote-name")
+    git(repo, "switch", "main")
+    assert kinds_after_scan(repo, ["local-work"])["local-work"] == {"not_merged"}
+
+
+def test_feature_checkout_upstream_is_not_a_release_base(tmp_path):
+    repo = setup_repo(tmp_path)
+    git(repo, "remote", "set-head", "origin", "--delete")
+    git(repo, "switch", "-c", "feature")
+    commit(repo, "feature")
+    git(repo, "push", "-u", "origin", "feature")
+    git(repo, "switch", "-c", "sub")
+    commit(repo, "sub")
+    git(repo, "switch", "feature")
+    git(repo, "merge", "--ff-only", "sub")
+    git(repo, "push", "origin", "feature")
+    assert kinds_after_scan(repo, ["sub"])["sub"] == {"not_merged"}
+
+
+def test_feature_started_from_release_line_in_main_checkout_still_reported(tmp_path):
+    # No origin/HEAD; the main checkout runs `git switch -c feat origin/main`, then pushes without -u.
+    repo = setup_repo(tmp_path)
+    git(repo, "remote", "set-head", "origin", "--delete")
+    git(repo, "switch", "-c", "feat", "--track", "origin/main")
+    commit(repo, "feature work")
+    git(repo, "push", "origin", "feat")
+    assert kinds_after_scan(repo, ["feat"])["feat"] == {"not_merged"}
+
+
+def test_issue_squash_does_not_hide_commits_beyond_copy_pushed_without_upstream(tmp_path):
+    repo = setup_repo(tmp_path)
+    git(repo, "switch", "-c", "3600002-fix")
+    commit(repo, "pushed fix")
+    git(repo, "push", "origin", "3600002-fix")
+    commit(repo, "local follow-up")
+    squash_on_main(repo, "fix: #3600002 Fix")
+    assert kinds_after_scan(repo, ["3600002-fix"])["3600002-fix"] == {"unpushed", "not_merged"}
+
+
+def test_issue_squash_does_not_hide_branch_whose_pushed_copy_was_deleted(tmp_path):
+    # Pushed without -u, follow-up committed locally, squash-merged, source branch deleted.
+    repo = setup_repo(tmp_path)
+    git(repo, "switch", "-c", "3600007-fix")
+    commit(repo, "pushed fix")
+    git(repo, "push", "origin", "3600007-fix")
+    commit(repo, "local follow-up")
+    squash_on_main(repo, "fix: #3600007 Fix")
+    git(repo, "push", "origin", "--delete", "3600007-fix")
+    with closing(ledger.open_ledger()) as conn:
+        ledger.ingest(conn, evidence(repo, "3600007-fix", "branch_create"), "create.jsonl")
+        ledger.ingest(conn, evidence(repo, "3600007-fix", "push"), "push.jsonl")
+        items, complete = radar.loose_ends(conn, with_completeness=True)
+    assert complete
+    assert {i["kind"] for i in items if i["branch"] == "3600007-fix"} == {"unpushed", "not_merged"}
