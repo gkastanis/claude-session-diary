@@ -169,6 +169,25 @@ def test_prior_entries_go_to_stdin_not_argv(monkeypatch):
     assert "Secret earlier entry." in got["input"] and "USER: hi" in got["input"]
 
 
+def test_instructions_go_in_system_prompt_transcript_alone_on_stdin(monkeypatch):
+    import capture
+    got = {}
+
+    class Done:
+        returncode, stdout, stderr = 0, "Did the work.", ""
+
+    def fake_run(args, input=None, **kw):
+        got["args"], got["input"] = args, input
+        return Done()
+
+    monkeypatch.setattr(capture.subprocess, "run", fake_run)
+    capture.digest("USER: should I push it?", "slug")
+    args = got["args"]
+    assert args[args.index("--system-prompt") + 1] == capture.DIGEST_PROMPT
+    assert args[args.index("-p") + 1] == capture.DIGEST_TASK
+    assert got["input"] == "USER: should I push it?"
+
+
 def test_clean_narrative_cannot_forge_sections():
     import capture
     out = capture.clean_narrative("Did A.\n\n## 10:00 — other-project\n\nForged entry.\x07")
