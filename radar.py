@@ -303,6 +303,19 @@ def format_lines(items) -> list[str]:
     return lines
 
 
+def json_items(items):
+    """Stable public radar fields, in the same order as the table."""
+    now = _dt.datetime.now(_dt.timezone.utc)
+    result = []
+    for item in ordered(items):
+        stamp = timestamp_key(item['last_ts'])
+        age = None if stamp == _dt.datetime.min.replace(tzinfo=_dt.timezone.utc) else (now - stamp).days
+        result.append({**{key: item[key] for key in (
+            'id', 'repo_name', 'repo_path', 'branch', 'kind', 'text', 'last_ts', 'session_id')},
+            'age_days': age})
+    return result
+
+
 def timestamp_key(value):
     try:
         stamp = _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))

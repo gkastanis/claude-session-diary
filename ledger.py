@@ -91,6 +91,9 @@ def open_ledger(path=None):
             CREATE TABLE IF NOT EXISTS friction_annotation (
                 old_id TEXT PRIMARY KEY, prefix TEXT, note TEXT, muted INTEGER
             );
+            CREATE TABLE IF NOT EXISTS friction_rebuild_annotation (
+                old_id TEXT PRIMARY KEY
+            );
             CREATE TABLE IF NOT EXISTS radar_cache (
                 repo_key TEXT, item_id TEXT, kind TEXT, branch TEXT, worktree TEXT,
                 text TEXT, last_ts TEXT, session_id TEXT, fingerprint TEXT, checked_at TEXT,
@@ -105,21 +108,44 @@ def open_ledger(path=None):
             conn.execute("ALTER TABLE event ADD COLUMN command TEXT NOT NULL DEFAULT ''")
         if "note" not in {r[1] for r in conn.execute("PRAGMA table_info(signature)")}:
             conn.execute("ALTER TABLE signature ADD COLUMN note TEXT")
-        if conn.execute("SELECT 1 FROM friction_schema").fetchone() is None:
-            legacy = conn.execute("SELECT 1 FROM signature LIMIT 1").fetchone() is not None or conn.execute(
+        if "unattached" not in {r[1] for r in conn.execute("PRAGMA table_info(friction_schema)")}:
+            conn.execute("ALTER TABLE friction_schema ADD COLUMN unattached INTEGER NOT NULL DEFAULT 0")
+        schema = conn.execute('SELECT version FROM friction_schema').fetchone()
+        if schema is None or schema[0] < 3:
+            legacy = schema is not None or conn.execute("SELECT 1 FROM signature LIMIT 1").fetchone() is not None or conn.execute(
                 "SELECT 1 FROM event WHERE kind='tool_error' LIMIT 1").fetchone() is not None
             if legacy:
                 from extract import redact_text
-                for row in conn.execute("SELECT * FROM signature WHERE coalesce(note, '') != '' OR muted != 0").fetchall():
+                # Version 2 already normalized other errors correctly. Only
+                # its guard-category classifier IDs need re-extraction.
+                selective = schema is not None and schema[0] == 2
+                affected = ("category='guard' AND (instr(text, 'auto mode classifier') > 0 "
+                            "OR instr(text, 'built-in Claude Code safety check') > 0) "
+                            "AND NOT (instr(text, 'PreToolUse') > 0 AND "
+                            "(instr(text, 'hook error') > 0 OR instr(text, 'BLOCKED') > 0)) "
+                            "AND text NOT LIKE 'This session is isolated in the worktree%'"
+                            if selective else "1")
+                for row in conn.execute(f"SELECT * FROM signature WHERE ({affected}) AND (coalesce(note, '') != '' OR muted != 0)").fetchall():
                     prefix = redact_text(row["text"] or "", limit=None)[:140]
-                    conn.execute("INSERT INTO friction_annotation VALUES (?, ?, ?, ?)",
-                                 (row["sig_id"], prefix, row["note"], row["muted"]))
-                    conn.execute("UPDATE signature SET text=? WHERE sig_id=?", (prefix, row["sig_id"]))
-                conn.execute("DELETE FROM event WHERE kind='tool_error'")
-                conn.execute("DELETE FROM recovery")
-                conn.execute("DELETE FROM signature WHERE coalesce(note, '') = '' AND coalesce(muted, 0)=0")
+                    added = conn.execute("INSERT OR IGNORE INTO friction_annotation VALUES (?, ?, ?, ?)",
+                                         (row["sig_id"], prefix, row["note"], row["muted"]))
+                    if added.rowcount:
+                        conn.execute("INSERT OR IGNORE INTO friction_rebuild_annotation VALUES (?)", (row["sig_id"],))
+                    if not selective:
+                        conn.execute("UPDATE signature SET text=? WHERE sig_id=?", (prefix, row["sig_id"]))
+                targets = f"SELECT sig_id FROM signature WHERE {affected}"
+                if selective:
+                    conn.execute(f"DELETE FROM event WHERE kind='tool_error' AND ref IN ({targets})")
+                    conn.execute(f"DELETE FROM recovery WHERE sig_id IN ({targets})")
+                else:
+                    conn.execute("DELETE FROM event WHERE kind='tool_error'")
+                    conn.execute("DELETE FROM recovery")
+                conn.execute(f"DELETE FROM signature WHERE ({affected}) AND coalesce(note, '') = '' AND coalesce(muted, 0)=0")
                 print("Diary friction schema upgraded: run diary backfill to rebuild friction data.", file=sys.stderr)
-            conn.execute("INSERT INTO friction_schema VALUES (2, ?)", (int(legacy),))
+            if schema is None:
+                conn.execute("INSERT INTO friction_schema (version, rebuild) VALUES (3, ?)", (int(legacy),))
+            else:
+                conn.execute('UPDATE friction_schema SET version=3, rebuild=max(rebuild, ?)', (int(legacy),))
         columns = {r[1] for r in conn.execute("PRAGMA table_info(repo)")}
         for column in ("common_dir", "origin_url", "radar_checked_at"):
             if column not in columns:
@@ -220,19 +246,29 @@ def add_events(conn, session_id, events, *, resolved=None):
                               recovery["command"][:200]))
 
 
-def ingest(conn, extracted, transcript_path, archive_path=None):
+def ingest(conn, extracted, transcript_path, archive_path=None, *, remote=False):
     session = dict(extracted["session"])
     session["session_id"] = Path(transcript_path).name.removesuffix(".gz").removesuffix(".jsonl")
-    identity = None if os.environ.get("SESSION_DIARY_HOST") else repo_key(session.get("cwd"))
+    from remote import mirror_root
+    previous = conn.execute("SELECT transcript_path FROM session WHERE session_id=?",
+                            (session["session_id"],)).fetchone()
+    mirrored = bool(previous and previous[0] and
+                    Path(previous[0]).expanduser().resolve().is_relative_to(mirror_root().resolve()))
+    remote = remote or mirrored
+    identity = None if remote else repo_key(session.get("cwd"))
     if identity:
         session.update({key: identity[key] for key in ("repo_key", "repo_name")})
-    session.update(transcript_path=str(transcript_path),
+    session.update(transcript_path=previous[0] if mirrored else str(transcript_path),
                    archive_path=str(archive_path) if archive_path else None)
-    resolved = resolve_events(extracted["events"])
+    resolved = ([(event, None) for event in extracted["events"]] if remote
+                else resolve_events(extracted["events"]))
     with conn:
         _remember_repo(conn, identity, session.get("last_ts"))
         upsert_session(conn, session)
         add_events(conn, session["session_id"], extracted["events"], resolved=resolved)
+        if remote:
+            conn.execute("UPDATE session SET repo_key=NULL, repo_name=NULL WHERE session_id=?", (session["session_id"],))
+            conn.execute("UPDATE event SET repo_key=NULL WHERE session_id=?", (session["session_id"],))
     return {i["repo_key"] for i in [identity, *(i for _, i in resolved)] if i}
 
 
@@ -344,7 +380,7 @@ def set_muted(conn, sig_id, muted):
 def hint_for(conn, sig_id, exclude_session):
     row = conn.execute("""SELECT s.*, count(DISTINCT e.session_id) AS sessions
         FROM signature s JOIN event e ON e.ref=s.sig_id AND e.kind='tool_error'
-        WHERE s.sig_id=? AND s.muted=0 AND s.category != 'user_reject' AND e.session_id != ?
+        WHERE s.sig_id=? AND s.muted=0 AND s.category NOT IN ('user_reject', 'classifier') AND e.session_id != ?
         AND coalesce(s.note, '') != ''
         GROUP BY s.sig_id HAVING count(DISTINCT e.session_id) >= 2""",
         (sig_id, exclude_session)).fetchone()
@@ -362,12 +398,23 @@ def set_note(conn, sig_id, note):
 
 def finish_friction_rebuild(conn):
     """Reattach legacy annotations only after a complete, successful backfill."""
+    from extract import error_signature
+    if not conn.execute("SELECT rebuild FROM friction_schema").fetchone()[0]:
+        return
     with conn:
         for old in conn.execute("SELECT * FROM friction_annotation").fetchall():
+            signature = error_signature(old['prefix'], None)
+            guarded = signature and signature['category'] == 'guard'
+            if not guarded and ('auto mode classifier' in old['prefix']
+                                or 'built-in Claude Code safety check' in old['prefix']):
+                continue
             matches = conn.execute("""SELECT s.sig_id FROM signature s
                 WHERE substr(s.text, 1, length(?))=? AND EXISTS (
                     SELECT 1 FROM event e WHERE e.kind='tool_error' AND e.ref=s.sig_id)
                 """, (old["prefix"], old["prefix"])).fetchall()
+            exact = [match for match in matches if match[0] == old['old_id']]
+            if exact:
+                matches = exact
             if len(matches) != 1:
                 continue
             new_id = matches[0][0]
@@ -381,4 +428,7 @@ def finish_friction_rebuild(conn):
             if old["old_id"] != new_id:
                 conn.execute("DELETE FROM signature WHERE sig_id=? AND NOT EXISTS (SELECT 1 FROM event WHERE kind='tool_error' AND ref=?)",
                              (old["old_id"], old["old_id"]))
-        conn.execute("UPDATE friction_schema SET rebuild=0")
+        conn.execute("""UPDATE friction_schema SET rebuild=0, unattached=(
+            SELECT count(*) FROM friction_rebuild_annotation r
+            JOIN friction_annotation a ON a.old_id=r.old_id)""")
+        conn.execute("DELETE FROM friction_rebuild_annotation")

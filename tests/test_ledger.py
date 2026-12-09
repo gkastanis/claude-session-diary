@@ -70,7 +70,7 @@ def test_remote_cwd_does_not_resolve_real_local_repo(tmp_path, monkeypatch):
     monkeypatch.setenv("SESSION_DIARY_HOST", "example-host")
     monkeypatch.setattr(ledger, "repo_key", lambda *a: pytest.fail("resolved remote cwd locally"))
     with closing(ledger.open_ledger()) as conn:
-        assert ledger.ingest(conn, data, "remote-session.jsonl") == set()
+        assert ledger.ingest(conn, data, "remote-session.jsonl", remote=True) == set()
         assert conn.execute("SELECT repo_key FROM session").fetchone()[0] is None
         assert conn.execute("SELECT repo_key FROM event").fetchone()[0] is None
         assert ledger.repos(conn) == []

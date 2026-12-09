@@ -135,6 +135,7 @@ Run the executable `./diary` wrapper from the repository checkout:
 ./diary radar                    # All known repos, last 30 days, with item ids
 ./diary radar --all              # Include older items
 ./diary radar --days 60          # Choose the session age window
+./diary radar --json             # JSON array for scripts
 ./diary radar --repo /path/to/repo
 ./diary dismiss <id>             # Hide until its git fingerprint changes
 ./diary backfill                 # Live transcripts and the archive
@@ -144,6 +145,22 @@ Run the executable `./diary` wrapper from the repository checkout:
 - **`diary radar`:** Checks known repositories in parallel with 8 workers and refreshes the cache for every repository checked. Items sort by last session timestamp (newest first), then kind, then branch. By default, items whose last session is within 30 days are shown; `--days N` changes that window and `--all` includes older items. Both flags work with `--repo PATH`. When older items are hidden, a footer reports how many (`<N> more older than <days> days (diary radar --all)`).
 - **`diary dismiss <id>`:** Hides an item until its git fingerprint changes. Lookup checks live radar items, then cached items, then a live check of the current worktree (including worktrees absent from the ledger, with a 2-second deadline). Dismissals fingerprint branch `HEAD`, plus the SHA-1 hash of porcelain status for uncommitted items, so editing an already-modified file without changing its porcelain status can leave that item dismissed.
 - **`diary backfill`:** Prefers a live transcript over its archived copy, archives live files, skips subagent directories, and prints JSON counts of `sessions`, `events` (by kind), `repos`, and `errors`. Counts reflect total rows in the ledger, so rerunning over the same input produces the same counts. Backfill refreshes the radar cache for every known repository after ingestion.
+
+`diary radar --json` uses the table's filters and ordering. It prints one UTF-8 JSON array on stdout, or `[]` when no items match. The hidden-older count goes to stderr. These fields will not be renamed or removed; future versions may add fields:
+
+| Field | Value |
+|---|---|
+| `id` | Item ID used by `diary dismiss`. |
+| `repo_name` | Repository name. |
+| `repo_path` | Main checkout path. |
+| `branch` | Branch name. |
+| `kind` | `uncommitted`, `unpushed`, or `not_merged`. |
+| `text` | Description of the unfinished work. |
+| `last_ts` | ISO timestamp as stored in the ledger. |
+| `age_days` | Integer elapsed days since `last_ts`, or `null` if unknown. |
+| `session_id` | Session that left the work. |
+
+Both `diary radar --repo` and `diary friction --repo` accept a path or a ledger repo name. Existing paths take precedence. A value without `/` that does not exist is looked up by name. Ambiguous names report all matching paths; unknown names report an error. Both errors exit with code `2`.
 
 ### What radar checks
 
@@ -196,13 +213,22 @@ The deterministic extractor records recurring tool failures from every tool with
 
 Error categories are:
 
-- `guard`: `PreToolUse` hook errors or blocks, worktree isolation messages, auto mode classifier blocks, and built-in Claude Code safety checks.
+- `guard`: `PreToolUse` hook errors or blocks and worktree isolation messages.
+- `classifier`: auto mode classifier refusals and built-in Claude Code safety checks.
 - `harness`: tool protocol errors starting with `<tool_use_error>`.
 - `user_reject`: tool calls rejected by the user.
 - `cli`: Bash `Exit code N` failures that include a meaningful error line (generic non-zero exits without an error line are skipped).
 - `other`: all other tool failures.
 
 Signatures strip ANSI escapes, redact secrets, replace paths with `<path>`, 7 to 40 character hex SHAs with `<sha>`, and numbers with `<n>`, and collapse whitespace (capped at 1,000 characters). The 8-character signature ID (`sig_id`) is the first 8 hex characters of the SHA-1 hash of the normalized signature text (up to 1,000 characters).
+
+Classifier refusals are safety judgments about a requested action. Ask the user before proceeding or have them run the command. Hook guards are rules the user set.
+
+Classifier signatures have the form `classifier: <action label> [<reason>]`. The reason comes from `Reason: [<reason>]`, so brackets in an embedded command are ignored. Refusals without that field use `built-in safety check`, `server-side`, or `no verdict` as their reason.
+
+For compound Bash commands, the label uses the highest-ranked action: git push, git history rewrite, git commit, crontab, remote shell, rm, then chmod/chown. Remaining commands have equal rank, so the first wins. The parser examines shell wrappers, shell command strings, loops, groups, function bodies, case branches, and command substitutions. Labels normalize paths, SHAs, and numbers and are limited to 60 characters. Other tools use the tool name. If action parsing fails, the label is `Bash`.
+
+Refusals must start with a recognized denial message. A failing command that prints classifier text keeps its ordinary Bash error signature.
 
 ### Commands
 
@@ -229,7 +255,21 @@ Report behavior:
 - Table lines wrap/truncate at word boundaries (up to terminal width, max 110 columns); `show` prints the full normalized signature text, occurrences, failing commands, and (when unnoted) recorded recoveries.
 - Re-ingestion updates stored signature text and category when a newer or equal timestamp is seen, while preserving notes and mute settings.
 - Legacy JSON inputs stored for non-Bash tools are hidden in reports and displayed as `<Tool> <file_path>`.
-- When opening a ledger written before the current friction schema, `open_ledger()` deletes old `tool_error` events, `recovery` rows, and unannotated signatures, saves existing notes and mute flags by their redacted 140-character prefix, and prints `Diary friction schema upgraded: run diary backfill to rebuild friction data.` to stderr. Until a clean `diary backfill` completes with zero errors, `diary friction` prints a rebuild reminder; a clean backfill reattaches each saved note and mute setting wherever its 140-character prefix uniquely matches one rebuilt signature.
+- Existing hook and worktree guard signature IDs are preserved.
+
+### Upgrade an existing ledger
+
+1. Run `./diary friction` to open the ledger and see the rebuild notice.
+2. Run `./diary backfill` to re-extract live and archived transcripts.
+3. If you imported sessions from mirrors, run `./diary backfill --projects <mirror>/<host> --host <host>` for each host.
+
+Run every backfill with the same `SESSION_DIARY_REMOTE_DIR` that `diary pull` uses. A plain backfill recognises an archived session as remote only by its earlier transcript path under that directory.
+4. Check that each JSON result has `"errors": 0`. Fix unavailable or corrupt inputs and rerun any backfill that reports errors.
+5. Run `./diary friction --all` to inspect the rebuilt report.
+
+The upgrade from friction schema 2 to 3 rebuilds only classifier entries. Other errors, recoveries, signatures, notes, and mutes stay intact. Hook and worktree guard notes and mutes survive. Earlier schema upgrades rebuild all friction data and reattach saved annotations when their redacted 140-character prefix matches exactly one rebuilt signature. The rebuild reminder stays until backfill completes with zero errors.
+
+Old classifier annotations cannot carry over to the new action-specific signatures. They stay in `friction_annotation`. After backfill, friction prints that rebuild's unattached count once on stderr. Leftovers from earlier upgrades are not counted again. Review the new classifier signatures and add any desired notes or mutes with `friction note` or `friction mute`.
 
 ### Recovery matching
 
@@ -269,8 +309,10 @@ To surface your notes to Claude automatically when a recurring error returns, ad
 
 How `hint.py` works:
 
+Claude Code does not run `PostToolUseFailure` for permission denials or validation-rejected calls. Notes on classifier, worktree-guard, and harness signatures appear in `diary friction` reports but never as hints. The ledger also excludes the `classifier` category from hint lookups.
+
 - Opens the ledger read-only and never writes to it.
-- Returns `additionalContext` only for signatures that have a user note, appeared in at least 2 other sessions, are not categorized as `user_reject`, and are not muted. Automatic recoveries never appear in hints.
+- Returns `additionalContext` only for signatures that have a user note, appeared in at least 2 other sessions, are not categorized as `user_reject` or `classifier`, and are not muted. Automatic recoveries never appear in hints.
 - Emits the exact text `Diary (seen in N earlier sessions): <note>`. The 300-character limit applies to the note; the prefix is added in full.
 - Hints each signature at most once per session. Private `0600` deduplication state lives in `$SESSION_DIARY_STATE_DIR/hints/<session_id>.json` with a nonblocking file lock (`<session_id>.lock`). Files older than 7 days are pruned when a hint is eligible.
 - Runs under a 150 ms budget (the Python entrypoint counts module imports and reserves 20 ms for startup, leaving 130 ms inside Python) and fails open on missing, locked, or unavailable ledgers (including ledgers that have not yet received the `note` column migration through a normal ledger open). Slow interpreter startup or shell logging can still exceed the wall-clock target.
@@ -356,10 +398,10 @@ For periodic synthesis of `journal/` entries into cross-linked `wiki/` pages (ou
 
 | Command | Options and arguments | Description |
 |---|---|---|
-| `diary radar` | `--repo PATH`, `--days N` (default `30`), `--all` | Check known repos for uncommitted changes, unpushed commits, and unmerged branches; refresh cache. |
+| `diary radar` | `--repo PATH_OR_NAME`, `--days N` (default `30`), `--all`, `--json` | Check known repos for uncommitted changes, unpushed commits, and unmerged branches; refresh cache. |
 | `diary dismiss` | `<id>` | Hide a radar item until its git fingerprint changes. |
 | `diary backfill` | `--projects PATH` (default `~/.claude/projects`), `--archive PATH` (default archive dir), `--host HOST` | Import live and archived transcripts into archive and ledger; refresh radar cache. |
-| `diary friction` | `--repo PATH`, `--days N` (default `30`), `--all`, `--category {guard,harness,user_reject,cli,other}`, `--noted` | List recurring tool errors ranked by distinct sessions. |
+| `diary friction` | `--repo PATH_OR_NAME`, `--days N` (default `30`), `--all`, `--category {guard,classifier,harness,user_reject,cli,other}`, `--noted` | List recurring tool errors ranked by distinct sessions. |
 | `diary friction show` | `<sig>` | Show full normalized signature text, occurrences, failed commands, and recoveries. |
 | `diary friction note` | `<sig> <text>` or `<sig> --clear` | Set (1 to 300 chars) or clear a user note on a signature. |
 | `diary friction mute` | `<sig>` | Suppress hints for a signature while keeping it in reports. |
@@ -389,7 +431,7 @@ All user settings are optional:
 
 Internal variables set by the scripts themselves:
 
-- `SESSION_DIARY_HOST`: Set by `diary pull` and `diary backfill --host` to append `@<host>` to headings, skip local git slug lookup, and avoid linking remote sessions to local repos.
+- `SESSION_DIARY_HOST`: Set by `diary pull` for capture to append `@<host>` to headings, skip local git slug lookup, and avoid linking remote sessions to local repos. Backfill passes remote status directly for `--projects` files when `--host` is given. Archive replay keeps remote status when the ledger's previous transcript path is under the mirror root; local archive sessions keep their repo links.
 - `SESSION_DIARY_ENTRY_TS`: Set by `diary pull` to write entries under the transcript's last timestamp in local time.
 - `SESSION_DIARY_STRICT_EXIT`: Set to `1` by `diary pull` so `capture.py` exits `3` on read, digest, or diary-write failures instead of failing open with `0`.
 - `CLAUDE_SESSION_DIARY_DIGESTING`: Set to `1` around the nested `claude -p` call as a recursion guard.

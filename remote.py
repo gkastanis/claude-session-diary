@@ -20,6 +20,11 @@ from state_paths import state_dir as resolve_state_dir
 CAPTURE_SCRIPT = Path(__file__).resolve().with_name("capture.py")
 
 
+def mirror_root():
+    return Path(os.environ.get("SESSION_DIARY_REMOTE_DIR") or
+                "~/.local/share/claude-session-diary/remote").expanduser()
+
+
 def log(event, **fields):
     print(json.dumps({"ts": dt.datetime.now().isoformat(timespec="seconds"),
                       "event": event, **fields}), file=sys.stderr, flush=True)
@@ -122,8 +127,7 @@ def _pull(hosts, *, seed, all, idle_minutes, dry_run, runner, capture_script, st
         return 0
     if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", h) for h in hosts):
         raise ValueError("Remote hosts must be SSH host aliases without paths or options")
-    root = Path(os.environ.get("SESSION_DIARY_REMOTE_DIR") or
-                "~/.local/share/claude-session-diary/remote").expanduser()
+    root = mirror_root()
     state_dir = resolve_state_dir()
     pull_dir = state_dir / "remote-pull"
     state_path = pull_dir / "state.json"

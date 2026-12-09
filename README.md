@@ -24,7 +24,7 @@ _22m · 47.3K in / 8.2K out · 312K cache · 12 tools · claude-opus-4-7 · sess
 - **Daily diary:** When a session ends (or compacts), a 1 to 3 sentence past-tense summary and a stats line (duration, token counts, tool calls, model, session ID) are appended to `~/diary/YYYY-MM-DD.md`. All projects go into one daily markdown file you can scan top to bottom or open in Obsidian.
 - **Recall at session start (optional):** A `SessionStart` hook gives Claude your recent diary entries and unfinished git work for the current repository, so a new session starts with context from the last one.
 - **Radar for unfinished work:** The capture hook keeps a local log of what each session did (git actions, branches, edited files). Running `./diary radar` lists uncommitted changes, unpushed commits, and unmerged branches across your repositories, along with the session that left each one.
-- **Friction report and hints (optional):** `./diary friction` ranks tool errors that keep returning across sessions. You can attach a short note to any recurring error, and an optional hook shows that note to Claude the next time the same error occurs.
+- **Friction report and hints (optional):** `./diary friction` ranks tool errors that keep returning across sessions. You can attach a short note to any recurring error, and an optional hook shows that note to Claude the next time the same error occurs. This works only for commands that ran and failed: Claude Code does not run the hook for refused or rejected calls (classifier refusals, guard blocks, invalid tool calls), so notes on those show only in the report.
 - **Pull from another machine:** `./diary pull` copies transcripts from your other machines over SSH and `rsync`, then runs them through the same diary pipeline.
 
 ## Requirements and install
@@ -85,6 +85,8 @@ Run `./diary` from the checkout (or symlink it onto your `PATH`):
 
 ```bash
 ./diary radar                    # Unfinished work across known repos (last 30 days)
+./diary radar --json             # JSON output for scripts
+./diary radar --repo <name>       # Filter by repo name (paths also work)
 ./diary dismiss <id>             # Hide a radar item until its git state changes
 ./diary friction                 # Recurring tool errors (last 30 days), ranked by sessions
 ./diary friction show <sig>      # Full error text, occurrences, and notes for one error

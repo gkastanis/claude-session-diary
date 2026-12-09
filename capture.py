@@ -352,7 +352,8 @@ def record_ledger(transcript_path, session_id, offset, end, diary_written=False)
         if diary_written:
             extracted["session"]["diary_ts"] = _dt.datetime.now(_dt.timezone.utc).isoformat()
         with closing(open_ledger()) as conn:
-            touched = ingest(conn, extracted, transcript_path, archived)
+            touched = ingest(conn, extracted, transcript_path, archived,
+                             remote=bool(os.environ.get("SESSION_DIARY_HOST")))
             if touched:
                 from radar import refresh_cache
                 refresh_cache(conn, touched)

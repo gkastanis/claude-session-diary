@@ -28,10 +28,10 @@ def test_capture_ingests_after_real_diary_write(tmp_path, monkeypatch):
     diary_dir = tmp_path / "diary"
     monkeypatch.setattr(capture, "append_diary", lambda slug, text: diary.append_entry(slug, text, diary_dir))
     original = ledger.ingest
-    def checked(conn, extracted, transcript_path, archive_path=None):
+    def checked(conn, extracted, transcript_path, archive_path=None, *, remote=False):
         assert list(diary_dir.glob("*.md"))
         assert archive_path.is_file()
-        original(conn, extracted, transcript_path, archive_path)
+        original(conn, extracted, transcript_path, archive_path, remote=remote)
     monkeypatch.setattr(ledger, "ingest", checked)
     assert capture.main() == 0
     with closing(ledger.open_ledger()) as conn:

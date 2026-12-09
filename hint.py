@@ -85,7 +85,7 @@ def context(event, deadline):
     session_id = event.get("session_id")
     if not isinstance(session_id, str) or not session_id:
         return None
-    signature = error_signature(event.get("error"), event.get("tool_name"))
+    signature = error_signature(event.get("error"), event.get("tool_name"), event.get("tool_input"))
     if signature is None or not ledger.ledger_path().is_file():
         return None
     remaining = deadline - time.monotonic()
