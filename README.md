@@ -71,7 +71,7 @@ chmod +x ~/projects/claude-session-diary/capture.sh
 }
 ```
 
-See `settings.json.example` for the optional `SessionStart` (`recall.sh`) and `PostToolUseFailure` (`hint.sh`) hooks.
+See `settings.json.example` for the optional `SessionStart` (`recall.sh`), `PostToolUseFailure` (`hint.sh`) and `PostToolUse` on `EnterWorktree` (`worktree_notes.sh`) hooks. The last one shows your notes on worktree guard refusals up front; see [worktree guard notes](docs/reference.md#worktree-guard-notes).
 
 3. Verify the install by ending a Claude Code session normally. After a few seconds, `~/diary/$(date +%F).md` should contain your first entry. If nothing shows up, check the log:
 

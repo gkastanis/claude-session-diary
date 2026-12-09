@@ -1,5 +1,5 @@
 {
-  "_comment": "Add the SessionEnd and PreCompact blocks to ~/.claude/settings.json. PreCompact is recommended: it writes an entry before each compaction, so long sessions keep their full story. The SessionStart block is OPTIONAL — it injects recent diary entries for the current project as a system message at session start. Adjust the absolute paths to match where you cloned this repo. The PostToolUseFailure block is OPTIONAL: hint.sh adds user notes for recurring errors.",
+  "_comment": "Add the SessionEnd and PreCompact blocks to ~/.claude/settings.json. PreCompact is recommended: it writes an entry before each compaction, so long sessions keep their full story. The SessionStart block is OPTIONAL: it injects recent diary entries for the current project as a system message at session start. Adjust the absolute paths to match where you cloned this repo. The PostToolUseFailure block is OPTIONAL: hint.sh adds user notes for recurring errors. Optional PostToolUse block: worktree_notes.sh shows guard notes after EnterWorktree; SessionStart also shows them in worktree sessions, once per session.",
   "hooks": {
     "SessionEnd": [
       {
@@ -38,6 +38,17 @@
           {
             "type": "command",
             "command": "/absolute/path/to/claude-session-diary/hint.sh"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "EnterWorktree",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/claude-session-diary/worktree_notes.sh"
           }
         ]
       }
