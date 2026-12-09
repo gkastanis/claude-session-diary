@@ -200,3 +200,11 @@ def test_bad_env_numbers_fall_back(monkeypatch):
     assert recall._env_int("SESSION_DIARY_RECALL_LIMIT", 5) == 5
     monkeypatch.setenv("SESSION_DIARY_RECALL_LIMIT", "-3")
     assert recall._env_int("SESSION_DIARY_RECALL_LIMIT", 5) == 1
+
+
+@pytest.mark.parametrize("heading", ["proj @example-host", "proj @example-host (before compact)",
+                                   "proj (before compact) @example-host"])
+def test_remote_heading_matches_slug(tmp_path, heading):
+    import recall
+    path = _write_diary(tmp_path, "2026-05-13", f"# 2026-05-13\n\n## 10:00 — {heading}\n\nRemote work.\n")
+    assert recall.parse_diary_file(path, "proj") == [("2026-05-13", "10:00", "Remote work.")]
