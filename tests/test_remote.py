@@ -353,7 +353,9 @@ print("Fixed the session digest.")
     checkpoint = s.state_dir / "session.json"
     before = checkpoint.read_bytes()
     assert json.loads(before)["offset"] == path.stat().st_size
-    local = __import__("datetime").datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")).astimezone()
+    # Built directly: Python 3.10 fromisoformat rejects a 2-digit fraction.
+    import datetime as _dt
+    local = _dt.datetime(2026, 12, 8, 21, 40, 5, 120000, tzinfo=_dt.timezone.utc).astimezone()
     diary_path = s.root / "diary" / f"{local:%Y-%m-%d}.md"
     body = diary_path.read_text()
     slug = "project" if cwd else "unknown"
