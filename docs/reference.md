@@ -314,9 +314,17 @@ Claude Code does not run `PostToolUseFailure` for permission denials or validati
 - Opens the ledger read-only and never writes to it.
 - Returns `additionalContext` only for signatures that have a user note, appeared in at least 2 other sessions, are not categorized as `user_reject` or `classifier`, and are not muted. Automatic recoveries never appear in hints.
 - Emits the exact text `Diary (seen in N earlier sessions): <note>`. The 300-character limit applies to the note; the prefix is added in full.
-- Hints each signature at most once per session. Private `0600` deduplication state lives in `$SESSION_DIARY_STATE_DIR/hints/<session_id>.json` with a nonblocking file lock (`<session_id>.lock`). Files older than 7 days are pruned when a hint is eligible.
+- Hints each signature at most once per session. Private `0600` deduplication state lives in `$SESSION_DIARY_STATE_DIR/hints/<session_id>.json` with a nonblocking file lock (`<session_id>.lock`). State files older than 7 days, and their lock files, are pruned when a hint is eligible.
 - Runs under a 150 ms budget (the Python entrypoint counts module imports and reserves 20 ms for startup, leaving 130 ms inside Python) and fails open on missing, locked, or unavailable ledgers (including ledgers that have not yet received the `note` column migration through a normal ledger open). Slow interpreter startup or shell logging can still exceed the wall-clock target.
 - Disable hints only with `SESSION_DIARY_HINTS=0`, disable the ledger layer and hints together with `SESSION_DIARY_LEDGER=0`, or remove the hook. Muting a signature (`./diary friction mute <sig>`) suppresses hints while keeping the signature in reports.
+
+### Worktree guard notes
+
+Claude Code does not fire `PostToolUseFailure` for refusals before execution, so worktree isolation refusals cannot show failure hints. In a worktree session, `SessionStart` instead shows non-empty, unmuted notes on `guard` signatures whose text starts with `This session is isolated in the worktree`. It ranks them by distinct session count, removes duplicate notes, and keeps complete lines within 1500 characters.
+
+For sessions that enter a worktree later, add the optional `PostToolUse` block from `settings.json.example`, with matcher `EnterWorktree` and the absolute path to executable `worktree_notes.sh`. Both hooks share the same claim state as failure hints and show this set of notes once per session, and again at the `SessionStart` that follows a compaction (source `compact`), because compaction can drop them from context. `SESSION_DIARY_HINTS=0` or `SESSION_DIARY_LEDGER=0` disables both paths. The entry hook has the same 150 ms budget and fail-open behavior as the failure hook; startup shares recall's 300 ms ledger budget.
+
+Each delivery appends a `worktree_notes_shown` JSON line to `SESSION_DIARY_LOG` (default `~/.claude/logs/claude-session-diary.jsonl`) with `session_id`, `count` of notes, and `hook` (`SessionStart` or `PostToolUse`). Logging failures do not block delivery.
 
 ## Pull sessions from another machine
 
@@ -425,7 +433,7 @@ All user settings are optional:
 | `SESSION_DIARY_LOOKBACK_DAYS` | `30` | Days back `recall.py` scans diary files. |
 | `SESSION_DIARY_RECALL_LIMIT` | `5` | Max diary entries returned at `SessionStart`. |
 | `SESSION_DIARY_RADAR_LIMIT` | `5` | Max radar items appended at `SessionStart`. |
-| `SESSION_DIARY_HINTS` | `1` | Set to `0` to disable `PostToolUseFailure` hints only. |
+| `SESSION_DIARY_HINTS` | `1` | Set to `0` to disable failure hints and worktree guard notes. |
 | `SESSION_DIARY_REMOTES` | empty | Space-separated SSH host aliases for `diary pull`. |
 | `SESSION_DIARY_REMOTE_DIR` | `~/.local/share/claude-session-diary/remote` | Mirror root for `diary pull` (one subdirectory per host). |
 

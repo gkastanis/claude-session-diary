@@ -41,6 +41,7 @@ def _claim(session_id, sig_id, deadline):
         try:
             if not path.is_symlink() and path.stat().st_mtime < cutoff:
                 path.unlink()
+                path.with_suffix(".lock").unlink(missing_ok=True)
         except FileNotFoundError:
             pass
     path = directory / (session_id + ".json")

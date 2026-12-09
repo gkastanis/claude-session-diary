@@ -19,6 +19,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import sys
 from pathlib import Path
 
@@ -140,7 +141,7 @@ def format_message(slug: str, entries: list[tuple[str, str, str]]) -> str:
     return "\n".join(lines)
 
 
-def radar_context(cwd):
+def radar_context(cwd, deadline=None):
     if os.environ.get("SESSION_DIARY_LEDGER", "1") == "0":
         return ""
     try:
@@ -151,7 +152,7 @@ def radar_context(cwd):
             return ""
         import time
         import sqlite3
-        deadline = time.monotonic() + 0.3
+        deadline = time.monotonic() + 0.3 if deadline is None else deadline
         identity = radar.local_checkout(cwd)
         if identity is None:
             return ""
@@ -192,10 +193,25 @@ def main(diary_dir: Path | None = None, today: _dt.date | None = None) -> int:
         entries = []
 
     parts = [format_message(slug, entries)] if entries else []
-    context = radar_context(cwd)
+    deadline = time.monotonic() + 0.3
+    try:
+        # A missing or broken guard_notes must not cost the diary and radar context.
+        from guard_notes import session_context, log_shown
+        notes = session_context(event, cwd, deadline)
+    except Exception:
+        notes = None
+    context = radar_context(cwd, deadline)
     if context:
         parts.append(context)
+    if notes:
+        parts.append(notes)
     emit("\n\n".join(parts) or None)
+    if notes:
+        sys.stdout.flush()
+        try:
+            log_shown(event, notes, "SessionStart")
+        except Exception:
+            pass
     return 0
 
 
