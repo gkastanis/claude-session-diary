@@ -4,6 +4,7 @@ import subprocess
 from contextlib import closing
 
 import ledger
+import pytest
 
 
 def git(path, *args):
@@ -60,6 +61,19 @@ def test_unknown_repo_stays_null_and_dismiss(tmp_path):
         ledger.dismiss(conn, "abc12345", "sha")
         assert ledger.is_dismissed(conn, "abc12345", "sha")
         assert not ledger.is_dismissed(conn, "abc12345", "changed")
+
+
+def test_remote_cwd_does_not_resolve_real_local_repo(tmp_path, monkeypatch):
+    repo = init_repo(tmp_path / "repo")
+    assert ledger.repo_key(str(repo)) is not None
+    data = evidence(repo)
+    monkeypatch.setenv("SESSION_DIARY_HOST", "example-host")
+    monkeypatch.setattr(ledger, "repo_key", lambda *a: pytest.fail("resolved remote cwd locally"))
+    with closing(ledger.open_ledger()) as conn:
+        assert ledger.ingest(conn, data, "remote-session.jsonl") == set()
+        assert conn.execute("SELECT repo_key FROM session").fetchone()[0] is None
+        assert conn.execute("SELECT repo_key FROM event").fetchone()[0] is None
+        assert ledger.repos(conn) == []
 
 
 def test_worktrees_share_identity_and_repo_name(tmp_path):

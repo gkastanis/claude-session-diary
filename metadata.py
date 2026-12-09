@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -99,7 +100,7 @@ def compute_metadata(transcript_path: str, start: int = 0, end: int | None = Non
                 if not isinstance(msg, dict):
                     continue
                 usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
-                model = msg.get("model") if isinstance(msg.get("model"), str) and msg.get("model") else None
+                model = _safe_model(msg.get("model"))
                 msg_id = msg.get("id")
                 if isinstance(msg_id, str) and msg_id:
                     by_id[msg_id] = (usage, model)
@@ -156,6 +157,10 @@ def compute_metadata(transcript_path: str, start: int = 0, end: int | None = Non
     }
 
 
+def _safe_model(model) -> str | None:
+    return model if isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9._:/@+-]{1,64}", model) else None
+
+
 def format_footer(meta: dict) -> str:
     """Format metadata dict as a single italics line, or empty string."""
     if not meta:
@@ -171,8 +176,9 @@ def format_footer(meta: dict) -> str:
         parts.append(f"{_humanize_tokens(int(meta['cache_read']))} cache")
     if meta.get("tool_calls"):
         parts.append(f"{int(meta['tool_calls'])} tools")
-    if meta.get("model"):
-        parts.append(str(meta["model"]))
+    model = _safe_model(meta.get("model"))
+    if model:
+        parts.append(model)
 
     if not parts:
         return ""

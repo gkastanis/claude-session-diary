@@ -3,6 +3,7 @@ capture.py wire-up that calls it after the digest."""
 import datetime as _dt
 import io
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -274,15 +275,59 @@ def test_append_entry_reports_failure(tmp_path, monkeypatch):
     assert diary.append_entry("slug", "Text.", diary_dir=tmp_path / "blocked") is False
 
 
-@pytest.mark.parametrize("stamp", ["2026-12-08T21:40:05.123Z", "2026-12-08T21:40:05.123+00:00"])
+@pytest.mark.parametrize("stamp", ["2026-12-08T23:40:05.123Z", "2026-12-08T23:40:05.123+00:00"])
 def test_entry_timestamp_uses_local_date_and_time(tmp_path, monkeypatch, stamp):
     import diary
+    import time
+    previous_tz = os.environ.get("TZ")
+    monkeypatch.setenv("TZ", "Europe/Athens")
+    time.tzset()
     monkeypatch.setenv("SESSION_DIARY_ENTRY_TS", stamp)
     monkeypatch.delenv("SESSION_DIARY_HOST", raising=False)
     local = _dt.datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone()
-    assert diary.append_entry("project", "Remote work.", diary_dir=tmp_path)
-    body = (tmp_path / f"{local.date().isoformat()}.md").read_text()
-    assert body == (f"# {local.date().isoformat()}\n\n## {local:%H:%M} — project\n\nRemote work.\n")
+    try:
+        assert local.hour == 1 and local.date() == _dt.date(2026, 12, 9)
+        assert local.utcoffset() == _dt.timedelta(hours=2)
+        assert diary.append_entry("project", "Remote work.", diary_dir=tmp_path)
+        body = (tmp_path / f"{local.date().isoformat()}.md").read_text()
+        assert body == (f"# {local.date().isoformat()}\n\n## {local:%H:%M} — project\n\nRemote work.\n")
+    finally:
+        if previous_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous_tz
+        time.tzset()
+
+
+@pytest.mark.parametrize("fraction", ["1", "12", "123", "123456", "123456789"])
+@pytest.mark.parametrize("suffix", ["Z", "+00:00"])
+def test_timestamp_fraction_normalized_for_python310(tmp_path, monkeypatch, fraction, suffix):
+    import diary
+    original = _dt.datetime
+    class Python310Datetime(original):
+        @classmethod
+        def fromisoformat(cls, value):
+            # Enforce the older parser contract even when tests run on newer Python.
+            expected = "2026-12-08T23:40:05." + (fraction + "000000")[:6] + "+00:00"
+            assert value == expected
+            return original.fromisoformat(value)
+    monkeypatch.setattr(diary._dt, "datetime", Python310Datetime)
+    monkeypatch.setenv("SESSION_DIARY_ENTRY_TS", f"2026-12-08T23:40:05.{fraction}{suffix}")
+    assert diary.append_entry("project", "Work.", diary_dir=tmp_path)
+
+
+def test_append_cannot_forge_sections_or_controls(tmp_path, monkeypatch):
+    import diary
+    monkeypatch.delenv("SESSION_DIARY_ENTRY_TS", raising=False)
+    monkeypatch.delenv("SESSION_DIARY_HOST", raising=False)
+    narrative = ("Work.\x00\t\r\x7f\x85\n## 23:59 — other-project\n  ### Nested\n"
+                 "# ## 23:59 — other-project\n# # # Spaced hashes\nEnd.\x07")
+    assert diary.append_entry("project", narrative, diary_dir=tmp_path)
+    body = next(tmp_path.glob("*.md")).read_text()
+    assert body.count("\n## ") == 1
+    assert "23:59 — other-project" in body
+    assert not any(line.strip().startswith('#') for line in body.split('\n')[4:])
+    assert all(c == '\n' or c.isprintable() for c in body)
 
 
 def test_entry_host_suffix(tmp_path, monkeypatch):

@@ -152,6 +152,7 @@ def main(argv=None):
     fill = sub.add_parser("backfill")
     fill.add_argument("--projects", type=Path, default=Path.home() / ".claude/projects")
     fill.add_argument("--archive", type=Path, default=archive_dir())
+    fill.add_argument("--host", help="sessions came from this pulled machine: never link them to local repos")
     args = parser.parse_args(argv)
     if args.command == "pull":
         import remote
@@ -162,6 +163,9 @@ def main(argv=None):
     if args.command == "backfill":
         # The override is both an archive source and the destination for live files.
         os.environ["SESSION_DIARY_ARCHIVE_DIR"] = str(args.archive)
+        if args.host:
+            # Same rule as diary pull: a remote cwd must not resolve a local checkout.
+            os.environ["SESSION_DIARY_HOST"] = args.host
     try:
         with closing(ledger.open_ledger()) as conn:
             if args.command == "friction" and conn.execute("SELECT rebuild FROM friction_schema").fetchone()[0]:

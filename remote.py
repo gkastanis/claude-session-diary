@@ -7,11 +7,12 @@ import json
 import os
 from pathlib import Path
 import re
+import stat as stat_module
 import subprocess
 import sys
 import tempfile
 import time
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 
 from state_paths import state_dir as resolve_state_dir
 
@@ -40,7 +41,8 @@ def transcript_context(path):
     """Stream JSON objects: first cwd, last timestamp, and whether the session was headless."""
     cwd = None
     timestamp = None
-    entrypoints = set()
+    has_messages = False
+    headless = True
     with path.open(encoding="utf-8", errors="replace") as stream:
         for line in stream:
             try:
@@ -51,13 +53,14 @@ def transcript_context(path):
                 continue
             if cwd is None and isinstance(item.get("cwd"), str):
                 cwd = item["cwd"]
-            if isinstance(item.get("entrypoint"), str):
-                entrypoints.add(item["entrypoint"])
-            if isinstance(item.get("timestamp"), str):
+            if item.get("type") in ("user", "assistant"):
+                has_messages = True
+                headless = headless and item.get("entrypoint") == "sdk-cli"
+            if isinstance(item.get("timestamp"), str) and item["timestamp"]:
                 timestamp = item["timestamp"]
     # `claude -p` runs (scripts, scheduled briefings) record entrypoint "sdk-cli";
     # one later resumed interactively also has "cli" lines and is kept.
-    return cwd if cwd is not None else "", timestamp, entrypoints == {"sdk-cli"}
+    return cwd if cwd is not None else "", timestamp, has_messages and headless
 
 
 def _offset(path):
@@ -72,27 +75,77 @@ def _load_pull_state(path):
         values = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
+    if not isinstance(values, dict):
+        raise ValueError("pull state must be an object")
     # Earlier pulls stored just the completed byte count.
-    return {key: {"size": value} if isinstance(value, int) else value
-            for key, value in values.items()}
+    state = {key: {"size": value} if isinstance(value, int) else value
+             for key, value in values.items()}
+    for value in state.values():
+        if not isinstance(value, dict) or not isinstance(value.get("size"), int) or value["size"] < 0:
+            raise ValueError("invalid pull size")
+        for field in ("failed", "exit3"):
+            if field in value:
+                failure = value[field]
+                if (not isinstance(failure, dict) or not isinstance(failure.get("size"), int)
+                        or not isinstance(failure.get("count" if field == "failed" else "first_failure"),
+                                          int if field == "failed" else (int, float))):
+                    raise ValueError("invalid pull failure state")
+    return state
+
+
+def _private_dir(path):
+    missing = []
+    parent = path
+    while not parent.exists():
+        missing.append(parent)
+        parent = parent.parent
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for directory in [path, *missing]:
+        directory.chmod(0o700)
 
 
 def pull(hosts=None, *, seed=False, all=False, idle_minutes=30, dry_run=False,
          runner=subprocess.run, capture_script=None):
+    previous_umask = os.umask(0o077)
+    try:
+        with ExitStack() as stack:
+            return _pull(hosts, seed=seed, all=all, idle_minutes=idle_minutes,
+                         dry_run=dry_run, runner=runner, capture_script=capture_script, stack=stack)
+    finally:
+        os.umask(previous_umask)
+
+
+def _pull(hosts, *, seed, all, idle_minutes, dry_run, runner, capture_script, stack):
     hosts = list(dict.fromkeys(hosts or os.environ.get("SESSION_DIARY_REMOTES", "").split()))
     if not hosts:
         print("No remote hosts configured.")
         return 0
     if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", h) for h in hosts):
         raise ValueError("Remote hosts must be SSH host aliases without paths or options")
-    root = Path(os.environ.get("SESSION_DIARY_REMOTE_DIR",
-                               "~/.local/share/claude-session-diary/remote")).expanduser()
+    root = Path(os.environ.get("SESSION_DIARY_REMOTE_DIR") or
+                "~/.local/share/claude-session-diary/remote").expanduser()
     state_dir = resolve_state_dir()
     pull_dir = state_dir / "remote-pull"
+    state_path = pull_dir / "state.json"
+    source = state_path if state_path.exists() else state_dir / "remote-pull.json"
+    try:
+        _load_pull_state(source)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        log("remote_pull_state_error", error_type=type(exc).__name__, error=str(exc))
+        print(f"Cannot read pull state: {exc}")
+        return 1
+    capture_output = None
+    logfile = os.environ.get("SESSION_DIARY_LOG")
+    if logfile and not dry_run:
+        try:
+            capture_output = stack.enter_context(open(logfile, "a", encoding="utf-8"))
+        except OSError as exc:
+            log("remote_log_open_failed", error_type=type(exc).__name__, error=str(exc))
+            print(f"Cannot open capture log: {exc}")
+            return 1
     if not dry_run:
-        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        pull_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        pull_dir.chmod(0o700)
+        _private_dir(state_dir)
+        _private_dir(pull_dir)
     # Dry runs transfer into a disposable mirror and leave persistent state alone.
     with (tempfile.TemporaryDirectory(prefix="diary-pull-") if dry_run else nullcontext(None)) as scratch:
         if dry_run:
@@ -107,7 +160,12 @@ def pull(hosts=None, *, seed=False, all=False, idle_minutes=30, dry_run=False,
             state_path = pull_dir / "state.json"
             # Read the former location once if upgrading an existing pull.
             source = state_path if state_path.exists() else state_dir / "remote-pull.json"
-            state = _load_pull_state(source)
+            try:
+                state = _load_pull_state(source)
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                log("remote_pull_state_error", error_type=type(exc).__name__, error=str(exc))
+                print(f"Cannot read pull state: {exc}")
+                return 1
             if not dry_run and source != state_path and source.exists():
                 _atomic_json(state_path, state)
                 # Keep the old file out of the lookup path once migrated.
@@ -115,18 +173,27 @@ def pull(hosts=None, *, seed=False, all=False, idle_minutes=30, dry_run=False,
             log("remote_pull_start", hosts=hosts)
             status = 0
             for host in hosts:
+                seeded_marker = f"{host}/.seeded"  # stems never contain a dot
+                if not seed and not all and seeded_marker not in state and not any(
+                        key.startswith(host + "/") for key in state):
+                    print(f"{host}: not seeded yet; run diary pull --host {host} --seed first (or --all to digest everything)")
+                    log("remote_pull_unseeded", host=host)
+                    status = 2
+                    continue
                 destination = root / host
                 if root.is_symlink() or destination.is_symlink():
                     continue
-                destination.mkdir(mode=0o700, parents=True, exist_ok=True)
-                argv = ["rsync", "-a", "--no-links", "--timeout=60", "-e",
+                _private_dir(root)
+                _private_dir(destination)
+                destination = destination.absolute()
+                argv = ["rsync", "-rt", "--no-links", "--chmod=Du=rwx,Dgo=,Fu=rw,Fgo=", "--timeout=60", "-e",
                         "ssh -o BatchMode=yes -o ConnectTimeout=10",
-                        "--include=/*/", "--include=/*/*.jsonl", "--exclude=*",
+                        "--include=/*/", "--include=/*/*.jsonl", "--exclude=*", "--",
                         f"{host}:.claude/projects/", str(destination) + "/"]
                 try:
-                    result = runner(argv, capture_output=True, text=True)
+                    result = runner(argv, capture_output=True, text=True, timeout=1800)
                     returncode, stderr = result.returncode, result.stderr or ""
-                except OSError as exc:
+                except (OSError, subprocess.TimeoutExpired) as exc:
                     returncode, stderr = -1, str(exc)
                 if returncode in (23, 24) and not seed:
                     log("remote_pull_partial", host=host, returncode=returncode)
@@ -139,13 +206,6 @@ def pull(hosts=None, *, seed=False, all=False, idle_minutes=30, dry_run=False,
                     print(f"{host}: pull failed (rsync exit {returncode}): {last}")
                     status = max(status, 1)
                     continue
-                seeded_marker = f"{host}/.seeded"  # stems never contain a dot
-                if not seed and not all and seeded_marker not in state and not any(
-                        key.startswith(host + "/") for key in state):
-                    print(f"{host}: not seeded yet; run diary pull --host {host} --seed first (or --all to digest everything)")
-                    log("remote_pull_unseeded", host=host)
-                    status = 2
-                    continue
                 captured = skipped_idle = unchanged = seeded = skipped_headless = 0
                 cutoff = time.time() - idle_minutes * 60
                 paths = []
@@ -153,12 +213,19 @@ def pull(hosts=None, *, seed=False, all=False, idle_minutes=30, dry_run=False,
                     if project.is_symlink() or not project.is_dir():
                         continue
                     for path in project.glob("*.jsonl"):
-                        if path.is_symlink() or not path.is_file():
-                            continue
-                        if not re.fullmatch(r"[A-Za-z0-9_-]+", path.stem):
-                            log("remote_skipped_name", host=host, name=path.name)
-                            continue
-                        paths.append((path, path.stat()))
+                        try:
+                            if path.is_symlink():
+                                continue
+                            info = path.stat()
+                            if not stat_module.S_ISREG(info.st_mode):
+                                continue
+                            if not re.fullmatch(r"[A-Za-z0-9_-]+", path.stem):
+                                log("remote_skipped_name", host=host, name=path.name)
+                                continue
+                            paths.append((path, info))
+                        except (OSError, UnicodeDecodeError, ValueError) as exc:
+                            log("remote_transcript_error", key=f"{host}/{path.stem}", error_type=type(exc).__name__)
+                            status = max(status, 1)
                 for path, stat in sorted(paths, key=lambda item: (item[1].st_mtime, str(item[0]))):
                     key = f"{host}/{path.stem}"
                     size = stat.st_size
@@ -173,17 +240,28 @@ def pull(hosts=None, *, seed=False, all=False, idle_minutes=30, dry_run=False,
                                 pass
                             state[key] = {"size": size}
                         continue
+                    value = state.get(key, {"size": 0})
+                    if "exit3" in value and value["exit3"]["size"] != size:
+                        value = {field: content for field, content in value.items() if field != "exit3"}
+                        if not dry_run:
+                            state[key] = value
+                            _atomic_json(state_path, state)
                     if stat.st_mtime > cutoff:
                         skipped_idle += 1
                         continue
-                    value = state.get(key, {"size": 0})
                     if size <= value["size"]:
                         unchanged += 1
                         continue
-                    if dry_run:
-                        print(f"Would capture {key} ({size} bytes): {path}")
+                    try:
+                        cwd, timestamp, headless = transcript_context(path)
+                    except (OSError, UnicodeDecodeError, ValueError) as exc:
+                        log("remote_transcript_error", key=key, error_type=type(exc).__name__)
+                        status = max(status, 1)
                         continue
-                    cwd, timestamp, headless = transcript_context(path)
+                    if dry_run:
+                        action = "skip headless" if headless else "capture"
+                        print(f"Would {action} {key} ({size} bytes): {path}")
+                        continue
                     if headless:
                         # Automated runs are not sessions to remember, and a digest
                         # of one tends to follow its prompt instead of summarising.
@@ -192,6 +270,9 @@ def pull(hosts=None, *, seed=False, all=False, idle_minutes=30, dry_run=False,
                         skipped_headless += 1
                         log("remote_skipped_headless", key=key, size=size)
                         continue
+                    exit3 = value.get("exit3", {})
+                    if value["size"] > 0 and not capture_state.exists():
+                        _atomic_json(capture_state, {"offset": value["size"], "entries": []})
                     event = {"session_id": path.stem, "transcript_path": str(path),
                              "cwd": cwd, "hook_event_name": "SessionEnd"}
                     env = dict(os.environ, SESSION_DIARY_HOST=host,
@@ -199,22 +280,29 @@ def pull(hosts=None, *, seed=False, all=False, idle_minutes=30, dry_run=False,
                     env.pop("SESSION_DIARY_ENTRY_TS", None)
                     if timestamp is not None:
                         env["SESSION_DIARY_ENTRY_TS"] = timestamp
-                    logfile = os.environ.get("SESSION_DIARY_LOG")
                     before = _offset(capture_state)
                     try:
-                        output = open(logfile, "a", encoding="utf-8") if logfile else nullcontext(None)
-                        with output as stream:
-                            result = subprocess.run(
-                                [sys.executable, str(capture_script or CAPTURE_SCRIPT)],
-                                input=json.dumps(event), text=True, env=env,
-                                stdout=stream, stderr=stream, timeout=900)
+                        result = subprocess.run(
+                            [sys.executable, str(capture_script or CAPTURE_SCRIPT)],
+                            input=json.dumps(event), text=True, env=env,
+                            stdout=capture_output, stderr=capture_output, timeout=900)
                         returncode = result.returncode
                     except (subprocess.TimeoutExpired, OSError):
                         returncode = -1
                     if returncode == 3:
-                        # The digest itself failed (model, auth, usage limit): always retry.
                         status = max(status, 1)
                         log("remote_capture_failed", key=key, returncode=returncode)
+                        first = exit3["first_failure"] if exit3.get("size") == size else time.time()
+                        if time.time() - first >= 48 * 3600:
+                            # Give up only after a failed attempt, so a long offline
+                            # gap is never mistaken for 48 hours of failures.
+                            state[key] = {"size": size}
+                            _atomic_json(state_path, state)
+                            log("remote_capture_gave_up", key=key, size=size, reason="exit3_48h")
+                            print(f"{key}: gave up after 48 hours of exit-3 failures ({size} bytes)")
+                            continue
+                        state[key] = {"size": value["size"], "exit3": {"size": size, "first_failure": first}}
+                        _atomic_json(state_path, state)
                         continue
                     if returncode or (size > before and _offset(capture_state) == before):
                         status = max(status, 1)

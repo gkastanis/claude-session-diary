@@ -91,6 +91,8 @@ def slugify(text: str) -> str:
 
 
 def resolve_project_slug(cwd: str) -> str:
+    if os.environ.get("SESSION_DIARY_HOST"):
+        return slugify(Path(cwd).name) if cwd else "unknown"
     cwd_path = Path(cwd) if cwd else Path.cwd()
     try:
         result = subprocess.run(
@@ -126,13 +128,14 @@ def snapshot_end(path: str) -> int:
     return 0
 
 
-def read_transcript(path: str, start: int = 0, end: int | None = None) -> str:
+def read_transcript(path: str, start: int = 0, end: int | None = None) -> str | None:
     """Read the transcript between byte `start` (an earlier digest's end) and
-    `end`, capped to the last TRANSCRIPT_BYTE_LIMIT bytes, and condense it."""
+    `end`, capped to the last TRANSCRIPT_BYTE_LIMIT bytes, and condense it.
+    Strict capture returns None on read failure so it cannot checkpoint it."""
     p = Path(path)
-    if not p.is_file():
-        return ""
     try:
+        if not p.is_file():
+            return None if os.environ.get("SESSION_DIARY_STRICT_EXIT") == "1" else ""
         size = p.stat().st_size if end is None else end
         if start > size:
             start = 0
@@ -145,7 +148,7 @@ def read_transcript(path: str, start: int = 0, end: int | None = None) -> str:
             raw = fh.read(max(0, size - fh.tell())).decode("utf-8", errors="replace")
     except Exception as e:
         log("transcript_read_failed", path=path, err=str(e)[:300])
-        return ""
+        return None if os.environ.get("SESSION_DIARY_STRICT_EXIT") == "1" else ""
     return condense_transcript(raw)
 
 
@@ -377,9 +380,13 @@ def main() -> int:
     state = load_state(session_id)
     end = snapshot_end(transcript_path)
     transcript = read_transcript(transcript_path, state["offset"], end)
+    if transcript is None:
+        return 3
     if not transcript:
         log("empty_transcript", slug=slug, offset=state["offset"])
         record_ledger(transcript_path, session_id, state["offset"], end)
+        if os.environ.get("SESSION_DIARY_STRICT_EXIT") == "1" and end > state["offset"]:
+            save_state(session_id, end, state["entries"])
         return 0
 
     narrative = digest(transcript, slug, state["entries"])
@@ -419,7 +426,7 @@ def main() -> int:
     if append_diary(f"{slug} (before compact)" if precompact else slug, entry) is False:
         # Nothing was written, so leave the checkpoint for the next digest.
         record_ledger(transcript_path, session_id, state["offset"], end)
-        return 0
+        return 3 if os.environ.get("SESSION_DIARY_STRICT_EXIT") == "1" else 0
     save_state(session_id, end, state["entries"] + ([narrative] if narrative else []))
     record_ledger(transcript_path, session_id, state["offset"], end, diary_written=bool(entry))
     return 0

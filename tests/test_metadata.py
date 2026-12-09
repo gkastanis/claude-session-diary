@@ -5,6 +5,27 @@ from pathlib import Path
 import pytest
 
 
+@pytest.mark.parametrize("model", ["ok\n## 23:59 — other-project", "bad\x00model",
+                                   "bad model", "m" * 65, "ümlaut"])
+def test_invalid_model_dropped_before_footer(tmp_path, model):
+    import metadata
+    path = tmp_path / "session.jsonl"
+    _write_jsonl(path, [_asst_record(model=model, usage={"input_tokens": 1})])
+    meta = metadata.compute_metadata(str(path))
+    assert meta["model"] is None
+    assert "\n" not in metadata.format_footer(meta)
+    assert model not in metadata.format_footer(meta)
+    assert model not in metadata.format_footer({"input_tokens": 1, "model": model})
+
+
+def test_model_allowlist_preserved(tmp_path):
+    import metadata
+    model = "AZaz09._:/@+-" + "m" * 51
+    path = tmp_path / "session.jsonl"
+    _write_jsonl(path, [_asst_record(model=model, usage={"input_tokens": 1})])
+    assert metadata.compute_metadata(str(path))["model"] == model
+
+
 # --- compute_metadata ---
 
 def _write_jsonl(path: Path, records: list[dict]) -> None:

@@ -8,6 +8,25 @@ from pathlib import Path
 import pytest
 
 
+def test_late_appended_remote_entries_sorted_before_limit(tmp_path):
+    import recall
+    _write_diary(tmp_path, "2026-12-09", "# 2026-12-09\n"
+                 "\n## 14:00 — project\n\nLocal work.\n"
+                 "\n## 09:00 — project @example-host\n\nOlder remote work.\n"
+                 "\n## 12:00 — project @example-host\n\nNoon remote work.\n")
+    entries = recall.collect_entries(tmp_path, "project", _dt.date(2026, 12, 9), 1, 2)
+    assert [entry[1] for entry in entries] == ["14:00", "12:00"]
+
+
+def test_same_minute_entries_keep_newest_first(tmp_path):
+    import recall
+    _write_diary(tmp_path, "2026-12-09", "# 2026-12-09\n"
+                 "\n## 14:00 — project (before compact)\n\nBefore compact.\n"
+                 "\n## 14:00 — project\n\nSession end.\n")
+    entries = recall.collect_entries(tmp_path, "project", _dt.date(2026, 12, 9), 1, 1)
+    assert [entry[2].strip() for entry in entries] == ["Session end."]
+
+
 def _write_diary(diary_dir: Path, date_str: str, content: str) -> Path:
     diary_dir.mkdir(parents=True, exist_ok=True)
     path = diary_dir / f"{date_str}.md"
