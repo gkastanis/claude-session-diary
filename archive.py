@@ -13,12 +13,16 @@ def archive_dir() -> Path:
                                Path.home() / ".local/share/claude-session-diary/archive"))
 
 
-def archive(transcript_path, session_id) -> Path | None:
+def archive(transcript_path, session_id, errors=None) -> Path | None:
+    """Copy the transcript to the archive as gzip. On failure return None and,
+    when an errors list is given, append the reason to it."""
     temporary = None
     try:
         source = Path(transcript_path).absolute()
         # Session ids name files, never directories.
         if not isinstance(session_id, str) or not session_id or Path(session_id).name != session_id:
+            if errors is not None:
+                errors.append("unsafe session id")
             return None
         root = archive_dir()
         directory = root / source.parent.name
@@ -44,7 +48,9 @@ def archive(transcript_path, session_id) -> Path | None:
                 shutil.copyfileobj(src, dest)
         os.replace(temporary, target)
         return target
-    except Exception:
+    except Exception as exc:
+        if errors is not None:
+            errors.append(f"{type(exc).__name__}: {exc}"[:200])
         return None
     finally:
         if temporary is not None:

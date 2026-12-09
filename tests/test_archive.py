@@ -34,6 +34,12 @@ def test_archive_failure_and_unsafe_id(tmp_path, monkeypatch):
     source.write_text("example\n")
     monkeypatch.setattr(os, "replace", lambda *a: 1 / 0)
     assert archive(source, "session") is None
+    errors = []
+    assert archive(source, "session", errors) is None
+    assert errors == ["ZeroDivisionError: division by zero"]
+    errors = []
+    assert archive(source, "../escape", errors) is None
+    assert errors == ["unsafe session id"]
     assert not list((tmp_path / "archive" / tmp_path.name).glob("*"))
 
 
