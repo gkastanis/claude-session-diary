@@ -5,6 +5,8 @@ import io
 import json
 import sys
 
+import pytest
+
 
 def _user(text):
     return json.dumps({"type": "user", "message": {"content": text}}) + "\n"
@@ -208,3 +210,19 @@ def test_run_turns_crashes_into_a_log_line(monkeypatch, capsys):
     monkeypatch.setattr(capture, "main", lambda: 1 / 0)
     assert capture.run() == 0
     assert '"crashed"' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("hook", ["SessionEnd", "PreCompact"])
+def test_strict_failed_digest_returns_three_without_advancing(monkeypatch, tmp_path, hook):
+    capture, transcript, event = _setup(monkeypatch, tmp_path)
+    transcript.write_text(_user("first"))
+    _run(monkeypatch, capture, event, "First done.")
+    before = capture._state_path(event["session_id"]).read_bytes()
+    with transcript.open("a") as stream:
+        stream.write(_user("retry this stretch"))
+    monkeypatch.setenv("SESSION_DIARY_STRICT_EXIT", "1")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({**event, "hook_event_name": hook})))
+    monkeypatch.setattr(capture, "digest", lambda *a: None)
+    monkeypatch.setattr(capture, "append_diary", lambda *a: pytest.fail("must defer diary"))
+    assert capture.run() == 3
+    assert capture._state_path(event["session_id"]).read_bytes() == before

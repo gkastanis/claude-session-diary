@@ -122,6 +122,12 @@ def friction_command(conn, args, parser):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="diary")
     sub = parser.add_subparsers(dest="command", required=True)
+    pull = sub.add_parser("pull")
+    pull.add_argument("--host", action="append")
+    pull.add_argument("--seed", action="store_true")
+    pull.add_argument("--all", action="store_true", help="Digest unseeded hosts too")
+    pull.add_argument("--idle-minutes", type=float, default=30)
+    pull.add_argument("--dry-run", action="store_true")
     view = sub.add_parser("radar")
     view.add_argument("--repo", type=Path)
     view.add_argument("--all", action="store_true", help="include older items")
@@ -147,6 +153,10 @@ def main(argv=None):
     fill.add_argument("--projects", type=Path, default=Path.home() / ".claude/projects")
     fill.add_argument("--archive", type=Path, default=archive_dir())
     args = parser.parse_args(argv)
+    if args.command == "pull":
+        import remote
+        return remote.pull(args.host, seed=args.seed, all=args.all,
+                           idle_minutes=args.idle_minutes, dry_run=args.dry_run)
     if os.environ.get("SESSION_DIARY_LEDGER", "1") == "0":
         return 0
     if args.command == "backfill":

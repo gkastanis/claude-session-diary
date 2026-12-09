@@ -259,6 +259,73 @@ Dismissals use branch HEAD, plus the porcelain status hash for uncommitted
 items, so editing an already modified file without changing its status may
 leave that item dismissed.
 
+## Sessions from another machine
+
+`diary pull` uses local rsync and SSH to mirror transcripts from another
+machine's `.claude/projects/`, then sends idle, new or grown sessions through
+the diary digest, archive and ledger pipeline. The remote machine needs
+`rsync` installed (native Windows OpenSSH alone is insufficient). Configure
+an SSH host alias with non-interactive access.
+Only direct project transcripts are mirrored, excluding subagent trees.
+
+Set `SESSION_DIARY_REMOTES` to space-separated SSH aliases, or pass repeatable
+`--host` options. `SESSION_DIARY_REMOTE_DIR` defaults to
+`~/.local/share/claude-session-diary/remote`; each host has its own subdirectory.
+`SESSION_DIARY_STATE_DIR` overrides the shared capture and pull state directory,
+which defaults to `~/.local/state/claude-session-diary`. Pull checkpoints and
+the lock live in `<state dir>/remote-pull/` (`state.json` and `lock`), protected
+from capture checkpoint pruning. Seeded capture checkpoints remain directly
+in `<state dir>/<session-id>.json`. `SESSION_DIARY_LOG`, if
+set, receives capture stdout and stderr; pull logs JSON lines to stderr.
+Remote entries use the transcript's last timestamp in local time and add
+`@<host>` to the project heading via `SESSION_DIARY_ENTRY_TS` and
+`SESSION_DIARY_HOST`.
+
+Both `diary` and `claude` must be on cron's PATH. Adjust the PATH for your
+installation, seed once, then schedule pulls:
+
+```cron
+PATH=/home/you/.local/bin:/usr/local/bin:/usr/bin:/bin
+0 * * * * diary pull --host example-host
+```
+
+The default idle threshold is 30 minutes (`--idle-minutes` overrides it).
+A host with no pull-state keys must first be seeded with `--seed`; otherwise
+pull skips it and prints instructions. Use `--all` to bypass this guard and
+digest all eligible historical sessions instead. `--dry-run` syncs into a
+temporary mirror and prints eligible sessions without changing persistent
+mirrors or state. `--seed --dry-run` prints how many transcripts would be seeded,
+including active ones. Overlapping pulls exit without doing work.
+
+Exit codes are 0 for success, 1 for transfer or capture failures, and 2 when
+any host is unseeded (2 takes precedence over 1). Rsync exits 23 and 24 are
+logged as partial transfers and the available transcripts are still selected,
+except during `--seed`, where they fail the seed so no old transcript is missed.
+Capture exit 3 (the digest call failed, for example a usage limit) is retried on
+every later pull. Other failures retry too, but after three at the same
+transcript size pull logs and prints that it gave up and checkpoints that size.
+Growth starts a fresh attempt count.
+
+Headless `claude -p` sessions (every transcript line has entrypoint `sdk-cli`,
+for example scheduled scripts) are checkpointed without a digest: they are not
+interactive work, and a digest of one tends to follow its prompt instead.
+
+To import old sessions into the ledger without generating historical digests,
+seed first, then backfill once using the same state directory:
+
+```bash
+export SESSION_DIARY_STATE_DIR="$HOME/.local/state/claude-session-diary"
+diary pull --host example-host --seed
+diary backfill --projects "$HOME/.local/share/claude-session-diary/remote/example-host"
+```
+
+Use your configured mirror root in the backfill path if you changed it.
+Seeding checkpoints all mirrored sessions, including active ones, without
+overwriting existing per-session capture state. Later pulls capture growth.
+Backfill populates the ledger and archive only, with no diary digests.
+Radar cannot check git state for repositories that exist only on the other
+machine.
+
 ## Friction ledger (v2 slice 2)
 
 The deterministic extractor records recurring failures from every tool. The

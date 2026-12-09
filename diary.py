@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -44,6 +45,20 @@ def append_entry(slug: str, narrative: str, diary_dir: Path | None = None) -> bo
         today = _dt.date.today().isoformat()
         path = diary_dir / f"{today}.md"
         timestamp = _dt.datetime.now().strftime("%H:%M")
+        entry_ts = os.environ.get("SESSION_DIARY_ENTRY_TS")
+        if entry_ts:
+            try:
+                local = _dt.datetime.fromisoformat(
+                    entry_ts.removesuffix("Z") + ("+00:00" if entry_ts.endswith("Z") else "")
+                ).astimezone()
+                today = local.date().isoformat()
+                timestamp = local.strftime("%H:%M")
+                path = diary_dir / f"{today}.md"
+            except (ValueError, OverflowError, OSError):
+                pass
+        host = os.environ.get("SESSION_DIARY_HOST", "").strip()
+        if host:
+            slug = f"{slug} @{host}"
 
         section = f"\n## {timestamp} — {slug}\n\n{narrative.strip()}\n"
         with path.open("a", encoding="utf-8") as fh:

@@ -26,6 +26,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from diary import append_entry as append_diary
 from metadata import compute_metadata, format_footer
+from state_paths import state_dir
 
 DIGEST_MODEL = os.environ.get("SESSION_DIARY_MODEL", "claude-haiku-5-5")
 DIGEST_TIMEOUT_SEC = 120
@@ -40,10 +41,7 @@ NOISE_RE = re.compile(
     r"<(system-reminder|local-command-[a-z]+|command-[a-z]+|task-notification)>.*?</\1>",
     re.DOTALL,
 )
-STATE_DIR = Path(os.environ.get(
-    "SESSION_DIARY_STATE_DIR",
-    Path.home() / ".local" / "state" / "claude-session-diary",
-))
+STATE_DIR = state_dir()
 PRIOR_ENTRIES_KEPT = 5
 STATE_MAX_AGE_DAYS = 30
 NARRATIVE_CHAR_LIMIT = 1500
@@ -385,11 +383,11 @@ def main() -> int:
         return 0
 
     narrative = digest(transcript, slug, state["entries"])
-    if narrative is None and precompact:
+    if narrative is None and (precompact or os.environ.get("SESSION_DIARY_STRICT_EXIT") == "1"):
         # The next PreCompact or the SessionEnd digest will cover this stretch.
         log("digest_deferred", slug=slug, offset=state["offset"])
         record_ledger(transcript_path, session_id, state["offset"], end)
-        return 0
+        return 3 if os.environ.get("SESSION_DIARY_STRICT_EXIT") == "1" else 0
     narrative = narrative or ""
 
     # Append metadata footer unless explicitly disabled. Parse failure must

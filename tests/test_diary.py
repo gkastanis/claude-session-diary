@@ -272,3 +272,37 @@ def test_append_entry_reports_failure(tmp_path, monkeypatch):
     assert diary.append_entry("slug", "Text.", diary_dir=tmp_path) is True
     monkeypatch.setattr(Path, "mkdir", lambda self, *a, **kw: (_ for _ in ()).throw(OSError("x")))
     assert diary.append_entry("slug", "Text.", diary_dir=tmp_path / "blocked") is False
+
+
+@pytest.mark.parametrize("stamp", ["2026-12-08T21:40:05.123Z", "2026-12-08T21:40:05.123+00:00"])
+def test_entry_timestamp_uses_local_date_and_time(tmp_path, monkeypatch, stamp):
+    import diary
+    monkeypatch.setenv("SESSION_DIARY_ENTRY_TS", stamp)
+    monkeypatch.delenv("SESSION_DIARY_HOST", raising=False)
+    local = _dt.datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone()
+    assert diary.append_entry("project", "Remote work.", diary_dir=tmp_path)
+    body = (tmp_path / f"{local.date().isoformat()}.md").read_text()
+    assert body == (f"# {local.date().isoformat()}\n\n## {local:%H:%M} — project\n\nRemote work.\n")
+
+
+def test_entry_host_suffix(tmp_path, monkeypatch):
+    import diary
+    monkeypatch.setenv("SESSION_DIARY_ENTRY_TS", "2026-12-08T21:40:05.123Z")
+    monkeypatch.setenv("SESSION_DIARY_HOST", "example-host")
+    assert diary.append_entry("project", "Remote work.", diary_dir=tmp_path)
+    assert " — project @example-host\n" in next(tmp_path.glob("*.md")).read_text()
+
+
+@pytest.mark.parametrize("host", ["", "   "])
+def test_invalid_timestamp_falls_back_to_now(tmp_path, monkeypatch, host):
+    import diary
+    monkeypatch.setenv("SESSION_DIARY_ENTRY_TS", "invalid")
+    monkeypatch.setenv("SESSION_DIARY_HOST", host)
+    before = _dt.datetime.now()
+    assert diary.append_entry("project", "Work.", diary_dir=tmp_path)
+    after = _dt.datetime.now()
+    bodies = [(p.name, p.read_text()) for p in tmp_path.glob("*.md")]
+    assert len(bodies) == 1
+    name, body = bodies[0]
+    assert name in {f"{before:%Y-%m-%d}.md", f"{after:%Y-%m-%d}.md"}
+    assert any(f"## {stamp:%H:%M} — project\n" in body for stamp in (before, after))

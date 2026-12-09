@@ -92,6 +92,9 @@ def parse_diary_file(path: Path, slug: str) -> list[tuple[str, str, str]]:
             flush()
             current_time = m.group(1)
             heading = m.group(2).strip()
+            # Host follows the compact suffix in current capture output; accept
+            # the reverse order too for entries written by earlier versions.
+            heading = re.sub(r" @[^\s]+(?= \(before compact\)$|$)", "", heading)
             if heading.endswith(PRECOMPACT_SUFFIX):
                 heading = heading[: -len(PRECOMPACT_SUFFIX)]
             current_match = heading == slug
